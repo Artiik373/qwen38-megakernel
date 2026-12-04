@@ -1,12 +1,53 @@
 """Server's status views: counters, /props, /v1/models, /slots, /metrics."""
 import os
+import re
 import threading
 import time
 
 import mk_limits
 from mk_chat import MEDIA_MARKER
-from mk_limits import DEF_MIN_P, DEF_TEMP, DEF_TOP_K, DEF_TOP_P, MAX_STOP, WARN_KEYS, WARN_KEY_LEN, WARN_TEXT_LEN
-from mk_log import log
+from mk_limits import MAX_STOP, WARN_KEYS, WARN_KEY_LEN, WARN_TEXT_LEN
+from mk_log import log, one_line
+
+# the MK_* variables /props shows (engine.env): the ones the server, the engine and the launchers read (tests/
+# test_mk_server.py checks the list against the sources). Any other MK_* name is not shown (another program's token in
+# the same shell is not this server's to publish); paths as file names (they hold the user's name and folders)
+ENV_SHOWN = frozenset("""
+MK_AB_F32 MK_AGENTS MK_ALLOW_HOSTS MK_API_KEY MK_ATTN MK_ATTN_PV16 MK_ATTN_S8 MK_ATTN_SPLIT MK_ATT_I8
+MK_CHAT_TEMPLATE_FILE MK_CHAT_TEMPLATE_KWARGS MK_CK_DEVICE MK_CK_EVERY MK_CK_SLOTS MK_CONSOLE_LOG MK_CONTENT_SPECIALS
+MK_CORS_ORIGINS MK_CUDAMALLOC MK_DATTN MK_DRAFT MK_DRAFT_Q4 MK_EMBD_DEVICE MK_EXACT MK_EXACT_REUSE MK_EXACT_SEG
+MK_EXACT_SPLIT MK_FAULT MK_FFMPEG MK_GSB MK_GSB_REPS MK_HOST MK_IMAGE_CACHE_MB MK_IMAGE_MAX_PIXELS MK_IMAGE_MAX_TOKENS
+MK_IQ4NL_Q8 MK_K1
+MK_K2 MK_K6 MK_K8 MK_K8_NT MK_KEEP_WARM_LOAD MK_KEEP_WARM_S MK_KV MK_KV_EMU_SPEC MK_KV_WIN MK_KV_WIN_ALL MK_L2_ATTN
+MK_L2_ATTN_CTX MK_L2_CK MK_L2_DN MK_L2_MTP MK_L2_MTP_KEEP MK_L2_MTP_R MK_L2_TOP MK_LOADLOG MK_LOAD_ASYNC MK_LOAD_GPURL
+MK_LOAD_IO MK_LOAD_PINBG MK_LOAD_POOL MK_LOAD_RQBG MK_MAX_BODY_MB MK_MAX_CONNECTIONS MK_MAX_IMAGES MK_MAX_INFLIGHT_MB
+MK_MAX_VIDEO_FRAMES MK_MEMLOG MK_MIN_P MK_MMPROJ MK_MODEL MK_MTP MK_MTP_KVC MK_MTP_Q4 MK_MTP_WIN MK_NO_MTP MK_PARK_MIB
+MK_PAR_RMAX MK_PFX MK_PF_BN MK_PF_CAP MK_PF_CHUNK MK_PF_GAPS MK_PF_GLU_MIX MK_PF_MIX MK_PF_PROFILE MK_PF_SOLO MK_PF_SYNC
+MK_PF_Y1 MK_PLAIN MK_POISON MK_POISON_LOG MK_POISON_SKIP MK_POLICY MK_PREFILL MK_PROFILE MK_PROFILE_SEQ MK_PROF_DUMP
+MK_PROF_DUMP_FILE MK_PROF_DUMP_N MK_PYTHON MK_RC MK_REASONING_FORMAT MK_REENC3 MK_REQUEST_TIMEOUT_S MK_RESERVE_EARLY
+MK_SIDE_MAX MK_SLOT_CK MK_SLOT_RESERVE_MIB MK_SLOT_SPILL MK_SPEC_LOG_FILE MK_STACK_LIMIT MK_STATE MK_STATE_WARM_MS
+MK_STORE_CHUNK_MIB MK_TEMP MK_TEST_NAN_AT MK_TEST_SLOTS_FAIL_AT MK_TIMEOUT_S MK_TOP_K MK_TOP_P MK_VERBOSE
+MK_VIDEO_CACHE_MB MK_VIDEO_CODECS MK_VIDEO_FPS
+MK_VIDEO_MAX_TOKENS MK_VOCAB_SERIAL MK_VRAM_MARGIN MK_VRAM_OVERCOMMIT MK_WATCHDOG MK_WATCHDOG_SPIN MK_WDIGEST
+""".split())
+ENV_PATHS = frozenset("MK_MODEL MK_MMPROJ MK_MTP MK_CHAT_TEMPLATE_FILE MK_FFMPEG MK_CONSOLE_LOG MK_SPEC_LOG_FILE "
+                      "MK_PROF_DUMP_FILE MK_PYTHON".split())
+# shown as (set): the key, and the names of the user's machines and the origins of their web UIs (MK_HOST, the bind
+# address, stays: it tells why a LAN client cannot connect)
+ENV_SET = frozenset("MK_API_KEY MK_ALLOW_HOSTS MK_CORS_ORIGINS".split())
+
+
+def file_name(p):
+    """a path's last part (either separator: a Windows path on Linux too), else p"""
+    return re.split(r"[\\/]", p.rstrip("\\/"))[-1] if isinstance(p, str) and p.rstrip("\\/") else p
+
+
+def env_shown(environ):
+    """engine.env of /props: ENV_SHOWN's variables as set, ENV_SET's as (set) (/props ends up in bug reports), path
+    values as their file names"""
+    return {k: "(set)" if k in ENV_SET and v else
+            file_name(v) if k in ENV_PATHS or os.path.isabs(v) or re.match(r"[A-Za-z]:[\\/]", v) else v
+            for k, v in sorted(environ.items()) if k in ENV_SHOWN}
 
 
 class InfoMixin:
@@ -15,7 +56,7 @@ class InfoMixin:
         key = key[:WARN_KEY_LEN]
         if key not in self.warned and len(self.warned) < WARN_KEYS:
             self.warned.add(key)
-            log("warning:", msg[:WARN_TEXT_LEN])
+            log("warning:", one_line(msg, WARN_TEXT_LEN))
 
     # ---- reporting: /props, /v1/models, /slots, /metrics ----
     METRICS = ("requests", "requests_bad", "requests_failed", "requests_cancelled", "deferred", "prompt_tokens",
@@ -36,6 +77,11 @@ class InfoMixin:
     def counters(self):
         with self._mlock:
             return dict(self.__dict__.get("metrics") or dict.fromkeys(self.METRICS, 0))
+
+    def gauges(self):
+        """the host cache's numbers for a full-screen console (read from its thread, each frame)"""
+        g = self.store_gauge
+        return {"parked": g[0], "store_used": g[1], "store_mib": self.store_mib if self.parked is not None else 0}
 
     def busy(self):
         return self.lock.locked()
@@ -64,7 +110,7 @@ class InfoMixin:
         return {
             "build": g(e, "build"), "lib": os.path.basename(str(g(a, "lib", ""))),
             "n_ctx": a.ctx, "kv": g(a, "kv"),  # (the KV format asked for; "auto" is resolved inside the engine)
-            "mtp": g(e, "has_mtp", True), "mtp_file": g(a, "mtp"),
+            "mtp": g(e, "has_mtp", True), "mtp_file": file_name(g(a, "mtp")),
             "draft_depth": g(a, "draft") if g(e, "has_mtp", True) else 0,
             "draft_vocab": os.path.basename(a.draft_vocab) if isinstance(g(a, "draft_vocab"), str) else None,
             "exact_reuse": bool(g(e, "exact", False)),
@@ -72,6 +118,7 @@ class InfoMixin:
                             "pinned": bool(g(a, "ck_pin") and g(e, "ck_pins", False)),
                             "slots": self.env_number("MK_CK_SLOTS", 8)},
             "keep_warm_s": self.warm_s, "prefill_cancel": bool(g(e, "_cancel", False)),
+            "pinned_host_mib": g(e, "pinned_mib", lambda: None)(),  # (page-locked host memory now; None: an older library)
             "host_cache": None if self.parked is None else {
                 "budget_mib": self.store_mib, "side_max": g(a, "side_max"), "park_mib": g(a, "park_mib"),
                 "park_min": g(a, "park_min"), "park_checkpoints": g(a, "park_cks"), "parked": self.store_gauge[0],
@@ -87,20 +134,20 @@ class InfoMixin:
                        "max_connections": mk_limits.MAX_CONNECTIONS, "request_timeout_s": mk_limits.REQUEST_TIMEOUT_S,
                        "max_images": mk_limits.MAX_IMAGES, "max_stop": MAX_STOP,
                        "image_max_pixels": self.env_number("MK_IMAGE_MAX_PIXELS", mk_limits.IMAGE_MAX_PIXELS)},
-            "env": {k: "(set)" if k == "MK_API_KEY" and val else val  # (not the key: /props ends up in bug reports)
-                    for k, val in sorted(os.environ.items()) if k.startswith("MK_")},
+            "env": env_shown(os.environ),
             "busy": self.busy(), "uptime_s": round(time.time() - self.t_start, 1) if self.t_start else 0.0,
         }
 
     def props(self):
         """the fields of llama-server's GET /props that the server has, plus `engine` (engine_info)"""
         b = getattr(self.eng, "build", None) or {}
-        params = {"temperature": DEF_TEMP, "top_k": DEF_TOP_K, "top_p": DEF_TOP_P, "min_p": DEF_MIN_P, "seed": -1,
+        params = {"temperature": mk_limits.DEF_TEMP, "top_k": mk_limits.DEF_TOP_K, "top_p": mk_limits.DEF_TOP_P,
+                  "min_p": mk_limits.DEF_MIN_P, "seed": -1,
                   "presence_penalty": 0.0, "frequency_penalty": 0.0, "max_tokens": -1, "n_predict": -1, "stop": [],
                   "stream": False, "n_probs": 0}
         return {
             "default_generation_settings": {"n_ctx": self.args.ctx, "params": params},
-            "total_slots": 1, "model_alias": self.model_id, "model_path": getattr(self.args, "model", None),
+            "total_slots": 1, "model_alias": self.model_id, "model_path": file_name(getattr(self.args, "model", None)),
             "modalities": {"vision": self.vision is not None, "video": bool(getattr(self, "video_ok", False)),
                            "audio": False},
             "media_marker": MEDIA_MARKER, "endpoint_slots": True, "endpoint_props": False, "endpoint_metrics": True,
@@ -122,8 +169,8 @@ class InfoMixin:
             meta["n_vocab"] = self.n_vocab()
         caps = ["completion"] + (["multimodal"] if self.vision is not None else [])
         return {"object": "list",
-                "data": [{"id": self.model_id, "object": "model", "created": int(self.t_start), "owned_by": "openjet",
-                          "meta": meta}],
+                "data": [{"id": self.model_id, "object": "model", "created": int(self.t_start),
+                          "owned_by": "megakernel", "meta": meta}],
                 "models": [{"name": self.model_id, "model": self.model_id, "type": "model", "capabilities": caps,
                             "details": {"format": "gguf"}}]}
 

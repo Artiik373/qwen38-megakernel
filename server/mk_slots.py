@@ -1,37 +1,75 @@
 """The engine's request lock, and the slot scheduler behind --agents."""
 import collections
+import contextlib
 import itertools
 import queue
 import threading
 import time
 import traceback
 
+import mk_log
 from mk_errors import ContextOverflow, PrefillCancelled
 from mk_limits import env_int
-from mk_log import log
+from mk_log import CON, log
 
 
 class FifoLock:
-    """the engine's lock: requests get it in the order they arrive (threading.Lock wakes an arbitrary waiter)"""
+    """the engine's lock: requests get it in the order they arrive (threading.Lock wakes an arbitrary waiter). A waiter
+    whose client leaves gives its turn up (turn(gone)): it holds no body and no place in the line meanwhile"""
+
+    POLL_S = 0.5  # how often a waiting request asks whether its client is still there (besides each release)
 
     def __init__(self):
         self._cv = threading.Condition()
         self._tickets = itertools.count()
         self._turn = 0
         self._held = False
+        self._left = set()  # tickets whose waiters gave their turn up
 
-    def acquire(self):
+    def acquire(self, gone=None):
+        """True once the lock is the caller's. gone (the waiting request's client left: () -> bool) is asked while it
+        waits: False once it is True, the turn given up"""
         with self._cv:
             t = next(self._tickets)
-            self._cv.wait_for(lambda: self._turn == t and not self._held)
+            try:
+                while not (self._turn == t and not self._held):
+                    self._cv.wait(None if gone is None else self.POLL_S)
+                    if gone is not None and not (self._turn == t and not self._held) and gone():
+                        self._leave(t)
+                        return False
+            except BaseException:  # (a ticket nobody takes would stall every one after it)
+                self._leave(t)
+                raise
             self._held = True
         return True
+
+    def _leave(self, t):
+        """(under _cv) ticket t gives its turn up; the turn passes over such tickets as it reaches them"""
+        self._left.add(t)
+        self._advance()
+
+    def _advance(self):
+        while not self._held and self._turn in self._left:
+            self._left.discard(self._turn)
+            self._turn += 1
+        self._cv.notify_all()
 
     def release(self):
         with self._cv:
             self._held = False
             self._turn += 1
-            self._cv.notify_all()
+            self._advance()
+
+    @contextlib.contextmanager
+    def turn(self, gone=None):
+        """with lock.turn(gone) as got: the block holds the lock, or got is False (the client left while it waited: the
+        block runs without it)"""
+        got = self.acquire(gone)
+        try:
+            yield got
+        finally:
+            if got:
+                self.release()
 
     def locked(self):
         return self._held
@@ -46,13 +84,20 @@ class FifoLock:
 SLOT_OWN_CTX = 1024  # --agents: the positions of the engine's own sequence (the warm-up's; the slots have their own)
 
 
+PREFIX_CHUNK = 4096  # common_prefix compares slices of this many tokens at C speed before it looks at single tokens
+
+
 def common_prefix(a, b):
-    """the length of the common prefix of two token lists"""
-    n = 0
-    for x, y in zip(a, b):
-        if x != y:
-            break
-        n += 1
+    """the length of the common prefix of two token lists: slices compared a chunk at a time, then the tokens of the
+    first chunk that differs one by one (~10x faster than a loop over the tokens at 232k; the same count)"""
+    n, i = min(len(a), len(b)), 0
+    while i < n:
+        j = min(i + PREFIX_CHUNK, n)
+        if a[i:j] != b[i:j]:
+            for k in range(i, j):
+                if a[k] != b[k]:
+                    return k
+        i = j
     return n
 
 
@@ -67,6 +112,11 @@ class SlotJob:
         self.sched, self.toks, self.sp, self.max_new, self.rid = sched, toks, sp, max_new, rid
         self.q = queue.Queue()
         self.state, self.slot, self.reused, self.left, self.n = "queued", None, 0, len(toks), 0
+        self.match = self.held = 0  # the prompt's common prefix with its slot's sequence, that sequence's length
+        # the slot's (cycles, drafted, accepted) when the job began decoding, the job's own since (None: unknown), and
+        # those as of the last cycle the request took from q (they travel with each cycle's tokens: the scheduler may
+        # have run further cycles by the time the request stops)
+        self.st0 = self.spent = self.seen = None
         self.closed = False
         self.t_submit, self.t_begin = time.time(), None
         self.gone, self.rest = (lambda: False), []
@@ -92,6 +142,8 @@ class SlotJob:
                 continue
             if isinstance(item, BaseException):
                 raise item
+            if isinstance(item, tuple):  # (a cycle's tokens and the job's counts after it)
+                item, self.seen = item
             return item
 
     def prompt(self, gone, progress=None):
@@ -145,16 +197,20 @@ class SlotScheduler:
     every chunk but a prompt's last as batched rows, each ending on the 32-token scan grid: up to 31 tokens off the
     budget; a last chunk of 32 tokens or fewer joins the one before, so the prompt keeps its checkpoint), so a prompt that
     arrives while others decode gets the reply it gets alone. A closed job is dropped from the queue, its prefill abandoned at the next chunk, or its slot left out of the
-    next cycle. Open-jet's SlotScheduler (--parallel / --agents), with jobs that can be closed at any point.
+    next cycle; a prompt fed by a call of its own (no slot decodes, or MK_PF_MIX=0) is stopped inside the call, at the
+    engine's next chunk (Engine.cancel_when), the slot back at the newest checkpoint the call neither saved nor
+    evicted. Open-jet's
+    SlotScheduler (--parallel / --agents), with jobs that can be closed at any point.
 
     With MK_EXACT (exact reuse; --agents sets it), a prompt never reuses the rows a slot decoded: those depend on how many
     drafts each cycle verified, which depends on the slots decoding beside it. A prompt that reaches into the slot's last
-    reply first takes the slot back to a checkpoint inside its last prompt (slot_begin with that prompt's tokens), as
-    Server.load_prompt restores a checkpoint with --exact-reuse (the engine does the same itself under MK_EXACT, so a slot
-    whose bookkeeping a failure cleared stays exact too).
+    reply resumes at a checkpoint inside its last prompt, as Server.load_prompt restores a checkpoint with --exact-reuse:
+    the engine's slot_begin goes back there itself under MK_EXACT (also in a slot whose bookkeeping a failure cleared);
+    the scheduler's own first slot_begin with the last prompt's tokens changes nothing then, and keeps a library without
+    that rule exact.
 
     The engine's keep-warm load (MK_KEEP_WARM_S) is armed when the scheduler goes idle and stopped before its next GPU
-    work: the slot calls do not stop it themselves."""
+    work (each slot call that runs GPU work stops it too: capi.cpp's gpu_engine)."""
 
     def __init__(self, eng, n, ctx):
         self.eng, self.n, self.ctx = eng, n, ctx
@@ -162,6 +218,10 @@ class SlotScheduler:
         self.mix = env_int("MK_PF_MIX", 256, 0)
         self.chunk = env_int("MK_PF_CHUNK", 512, 0)
         self.solo = env_int("MK_PF_SOLO", 0, 0)
+        if mk_log.VERBOSE:  # (tokens per call while no slot decodes, in the form of the engine's line for MK_PF_CAP)
+            CON.line(f"[mk] slot prefill chunk: {self.solo} tokens (MK_PF_SOLO {self.solo}"
+                     f"{': the whole prompt in one call' if not self.solo else ''})")
+        self.watch = getattr(eng, "cancel_when", None)
         self.cv = threading.Condition()
         self.pending = collections.deque()  # jobs waiting for a slot (under cv)
         self.free = list(range(n))
@@ -171,6 +231,7 @@ class SlotScheduler:
         self.last = [None] * n  # each slot's latest job (GET /slots)
         self.warm = False  # the keep-warm load is armed
         self.cycles = 0
+        self.stats = eng.slot_stats if getattr(eng, "slot_stats_ok", False) else None  # (a slot's draft counters)
         threading.Thread(target=self.run, name="mk-slots", daemon=True).start()
 
     def submit(self, toks, sp, max_new, rid=0):
@@ -221,6 +282,21 @@ class SlotScheduler:
         self.seq[slot], self.held[slot] = [], 0
         self.free.append(slot)
 
+    def _abandon(self, slot, job, kept):
+        """the job's prompt is not fed further (its client left): the slot keeps `kept` (as the engine holds it)"""
+        del self.filling[slot]
+        self.seq[slot], self.held[slot] = list(kept), len(kept)
+        self.free.append(slot)
+        self._end(job)
+
+    def _kept(self, slot):
+        """the slot's tokens as the engine holds them ([]: unknown, its next prompt is matched against nothing)"""
+        try:
+            return self.eng.slot_sequence(slot)
+        except Exception as e:
+            log(f"slot {slot}: {e}")
+            return []
+
     def _prefilled(self, slot, job):
         """the job's prompt is in: it decodes from the next cycle on"""
         del self.filling[slot]
@@ -230,6 +306,9 @@ class SlotScheduler:
             self._end(job)
         else:
             job.state = "decode"
+            if self.stats is not None:
+                job.st0 = self.stats(slot)
+                job.spent = (0, 0, 0)
             self.active[slot] = job
 
     def run(self):
@@ -265,16 +344,20 @@ class SlotScheduler:
                 # another conversation for the few template tokens it shares): reused - discarded tokens of the slot's
                 # last prompt (open-jet counts its reply too, which the conversation's own next turn re-renders: then a
                 # long reply could send that turn to another conversation's slot)
-                slot = max(self.free, key=lambda s: 2 * common_prefix(self.seq[s], job.toks) - self.held[s])
+                match = {s: common_prefix(self.seq[s], job.toks) for s in self.free}
+                slot = max(self.free, key=lambda s: 2 * match[s] - self.held[s])
                 self.free.remove(slot)
-                admit.append((slot, job))
+                admit.append((slot, job, match[slot]))
         if self.warm:
             self.warm = False
             eng.keep_warm(False)
-        for slot, job in admit:
+        for slot, job, match in admit:
+            job.match, job.held = match, len(self.seq[slot])
             try:
+                # (exact reuse: see the class; a slot holding nothing past its last prompt, one whose prompt was
+                # abandoned, is kept whole: from its end the first call could only go back to an earlier checkpoint)
                 p = self.held[slot]
-                if self.exact and p and common_prefix(self.seq[slot], job.toks) >= p:  # (exact reuse: see the class)
+                if self.exact and 0 < p < len(self.seq[slot]) and job.match >= p:
                     eng.slot_begin(slot, job.toks[:p], *job.sp)
                 job.reused = eng.slot_begin(slot, job.toks, *job.sp)
             except Exception as e:  # (reported to the request; the others go on)
@@ -292,19 +375,20 @@ class SlotScheduler:
             try:
                 if job.closed:  # (the slot keeps what was fed)
                     eng.slot_prefill(slot, 0)
-                    del self.filling[slot]
-                    self.seq[slot] = job.toks[:len(job.toks) - job.left]
-                    self.held[slot] = len(self.seq[slot])
-                    self.free.append(slot)
-                    self._end(job)
+                    self._abandon(slot, job, job.toks[:len(job.toks) - job.left])
                 else:
                     mixed = self.active and self.mix > 0
                     if mixed:  # (a slot whose prompt this chunk completes decodes from the next cycle on)
                         slots = sorted(self.active)
-                    job.left = eng.slot_prefill(slot, self.mix if mixed else (self.chunk if self.active else self.solo)
-                                                or 1 << 30)
+                    # (a call of its own can hold the whole prompt: a watcher stops it once the job is closed; a mixed
+                    # chunk of 256 rows is within one engine chunk, which a cancel does not split)
+                    with self.watch(lambda: job.closed) if self.watch and not mixed else contextlib.nullcontext():
+                        job.left = eng.slot_prefill(slot, self.mix if mixed else (self.chunk if self.active else self.solo)
+                                                    or 1 << 30)
                     if job.left == 0:
                         self._prefilled(slot, job)
+            except PrefillCancelled:  # (its client left during the call: the engine went back to a checkpoint before it)
+                self._abandon(slot, job, self._kept(slot))
             except Exception as e:  # (the chunk's own request fails: the decoding slots were not stepped, they go on)
                 self.filling.pop(slot, None)
                 self._fail(slot, job, e)
@@ -326,6 +410,8 @@ class SlotScheduler:
                 continue
             self.seq[s] += toks
             job.n += len(toks)
-            job.q.put(toks)
+            if job.st0 is not None:
+                job.spent = tuple(b - a for a, b in zip(job.st0, self.stats(s)))
+            job.q.put((toks, job.spent))
             if job.n >= job.max_new or any(eng.is_eog(t) for t in toks):
                 self._finish(s)

@@ -70,16 +70,18 @@ inline bool mk_win_wide(const char * s, std::wstring & w) {
     }
     return true;
 }
-// the server's paths are UTF-8, which the CRT's narrow open would read in the ANSI code page
+// the server's paths are UTF-8, which the CRT's narrow open would read in the ANSI code page (not inherited by a child
+// process, as O_CLOEXEC on Linux)
 inline int mk_open(const char * path, int flags) {
     std::wstring w;
-    return mk_win_wide(path, w) ? _wopen(w.c_str(), flags) : _open(path, flags);
+    return mk_win_wide(path, w) ? _wopen(w.c_str(), flags | _O_NOINHERIT) : _open(path, flags | _O_NOINHERIT);
 }
 
 inline void * mmap(void *, size_t len, int, int, int fd, long long off) { return mk_win_mmap_ro(fd, len, off); }
 inline int munmap(void * p, size_t) { return mk_win_munmap(p); }
 inline char * realpath(const char * path, char * resolved) { return _fullpath(resolved, path, PATH_MAX); }
 inline int mkdir(const char * path, int) { return _mkdir(path); }
+// (an empty value removes the variable, where POSIX keeps it set and empty: the CRT has no empty variables)
 inline int setenv(const char * name, const char * value, int overwrite) {
     return !overwrite && getenv(name) ? 0 : _putenv_s(name, value);
 }

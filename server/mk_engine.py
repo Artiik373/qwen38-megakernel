@@ -1,10 +1,58 @@
 """The engine's C API through ctypes."""
+import array
 import contextlib
 import ctypes
 import json
+import re
 import threading
 
-from mk_errors import PrefillCancelled
+from mk_errors import BadRequest, ContextOverflow, PrefillCancelled
+
+# the C API version this binding is written for: qwen38_mk_c.h's QWEN38_MK_API_VERSION (tests/test_engine_capi.py checks
+# that they agree)
+API_VERSION = 1
+
+# a -DMK_MAXD definition in the build's flags (nvcc's -D NAME=VALUE or -DNAME=VALUE; a C integer: decimal, hex, octal)
+MAXD_FLAG = re.compile(r"-D\s*MK_MAXD=(0[xX][0-9a-fA-F]+|\d+)(?![\w.])")
+# mk_build_info's maxd field in build info that is not JSON (MKFLAGS with a quote; the field comes after the flags)
+MAXD_RAW = re.compile(r'"maxd": (\d+)[,}]')
+
+
+def reply_reserve(build):
+    """the positions a reply leaves free at the context's end (ContextOverflow.RESERVE) for a library's build (mk_build_info):
+    the engine steps while n + MAXD + 2 < ctx, MAXD the verify pass's rows, 8, or 16 in a -DMK_MAXD=16 build. MAXD is the
+    build's own number ("maxd"); a library before it: the last -DMK_MAXD definition in the flags, as for the compiler.
+    Build info that is not JSON is searched as text"""
+    if not isinstance(build, dict):
+        return ContextOverflow.RESERVE
+    maxd = build.get("maxd")
+    if "raw" in build:
+        found = MAXD_RAW.findall(str(build["raw"]))
+        maxd = int(found[-1]) if found else None
+    if not (isinstance(maxd, int) and not isinstance(maxd, bool) and maxd > 0):
+        found = MAXD_FLAG.findall(str(build.get("flags", build.get("raw", ""))))
+        if not found:
+            return ContextOverflow.RESERVE
+        v = found[-1]
+        maxd = int(v, 16) if v[:2] in ("0x", "0X") else int(v, 8) if len(v) > 1 and v[0] == "0" else int(v)
+    return max(ContextOverflow.RESERVE, maxd + 3)
+
+
+# the ids Engine.tokenize's first pass has room for at most: a text with more is tokenized twice (the first pass counts)
+TOKENIZE_IDS = 1 << 20
+
+
+def c_ints(values):
+    """a list of ints (token ids) as a C int array for the C API, through array('i') (C int too): several times faster
+    than ctypes' constructor for a long prompt, the same bytes; a value outside int's range is an OverflowError, where
+    ctypes' constructor would wrap it. The ctypes array keeps the array it is made from alive."""
+    a = array.array("i", values)
+    return (ctypes.c_int * len(a)).from_buffer(a) if a else (ctypes.c_int * 0)()
+
+
+def ints(out, n):
+    """the first n values of a C int array (ctypes) as a list, read through its buffer"""
+    return memoryview(out).cast("B").cast("i")[:n].tolist()
 
 
 class Engine:
@@ -12,6 +60,14 @@ class Engine:
 
     def __init__(self, lib, model, ctx, n_draft, draft_vocab, kv_mode=-1, mtp=None):
         L = self.L = ctypes.CDLL(lib)
+        # a library of another C API version is refused before the load; one before mk_api_version is served with what
+        # its exports offer (the hasattr checks below)
+        if hasattr(L, "mk_api_version"):
+            L.mk_api_version.restype, L.mk_api_version.argtypes = ctypes.c_int, []
+            v = L.mk_api_version()
+            if v != API_VERSION:
+                raise RuntimeError(f"{lib} has C API version {v}, this server needs version {API_VERSION} "
+                                   f"(qwen38_mk_c.h): use a library and a server of the same build (rebuild the library)")
         vp, ip, cp = ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_char_p
         sig = {
             "mk_new": (vp, [cp, ctypes.c_int, ctypes.c_int, cp, ctypes.c_int]),
@@ -63,7 +119,7 @@ class Engine:
         else:
             self.h = L.mk_new(model.encode(), ctx, n_draft, dv, kv_mode)
         if not self.h:
-            raise RuntimeError(L.mk_last_error().decode())
+            raise RuntimeError(L.mk_last_error().decode(errors="replace"))
         self.has_mtp = True  # False: no MTP layer, plain decoding at depth 0
         if hasattr(L, "mk_has_mtp"):
             L.mk_has_mtp.restype, L.mk_has_mtp.argtypes = ctypes.c_int, [vp]
@@ -87,11 +143,16 @@ class Engine:
         self._progress = hasattr(L, "mk_prefill_progress")
         if self._progress:
             L.mk_prefill_progress.restype, L.mk_prefill_progress.argtypes = None, [vp, ip, ip]
-        # decode statistics; the library's build (commit, engine flags; libraries before it: unknown)
+        # decode statistics (mk_stats2: 64-bit, with the page-locked host memory; libraries before it: mk_stats, whose
+        # long is 32 bits on Windows); the library's build (commit, engine flags; libraries before it: unknown)
         self._stats = hasattr(L, "mk_stats")
         if self._stats:
             lp = ctypes.POINTER(ctypes.c_long)
             L.mk_stats.restype, L.mk_stats.argtypes = None, [vp, lp, lp, lp]
+        self._stats2 = hasattr(L, "mk_stats2")
+        if self._stats2:
+            L.mk_stats2.restype = ctypes.c_int
+            L.mk_stats2.argtypes = [vp, ctypes.POINTER(ctypes.c_longlong), ctypes.c_int]
         # conversation state in host memory: side requests and parked conversations (libraries before it: neither)
         self.store = hasattr(L, "mk_park")
         if self.store:
@@ -115,14 +176,21 @@ class Engine:
             L.mk_ck_pin.restype, L.mk_ck_pin.argtypes = ctypes.c_int, [vp, ip, ctypes.c_int]
             L.mk_ck_pinned.restype, L.mk_ck_pinned.argtypes = ctypes.c_int, [vp, ip, ctypes.c_int]
         # parallel slots (--agents: SlotScheduler; open-jet's slot API, MKEngine::slots_open; libraries before them: none)
-        self.slots = all(hasattr(L, n) for n in ("mk_slots_open2", "mk_slot_begin2", "mk_slot_prefill", "mk_slots_step"))
+        self.slots = all(hasattr(L, n) for n in ("mk_slots_open2", "mk_slot_begin2", "mk_slot_prefill", "mk_slots_step",
+                                                 "mk_slot_sequence"))
         if self.slots:
             ci, cf = ctypes.c_int, ctypes.c_float
             for name, args in (("mk_slots_open2", [vp, ci, ci, ci]),
                                ("mk_slot_begin2", [vp, ci, ip, ci, cf, cf, ci, cf, ctypes.c_ulonglong, ci, ci]),
-                               ("mk_slot_prefill", [vp, ci, ci]), ("mk_slots_step", [vp, ip, ci, ip, ci, ip])):
+                               ("mk_slot_prefill", [vp, ci, ci]), ("mk_slots_step", [vp, ip, ci, ip, ci, ip]),
+                               ("mk_slot_sequence", [vp, ci, ip, ci])):
                 f = getattr(L, name)
                 f.restype, f.argtypes = ci, args
+        # each slot's decode cycles and drafts (the reply lines' draft acceptance; libraries before it: none)
+        self.slot_stats_ok = self.slots and hasattr(L, "mk_slot_stats")
+        if self.slot_stats_ok:
+            lp = ctypes.POINTER(ctypes.c_long)
+            L.mk_slot_stats.restype, L.mk_slot_stats.argtypes = ctypes.c_int, [vp, ctypes.c_int, lp, lp, lp]
         self.n_vocab = 0  # (libraries before mk_n_vocab: unknown)
         if hasattr(L, "mk_n_vocab"):
             L.mk_n_vocab.restype, L.mk_n_vocab.argtypes = ctypes.c_int, [vp]
@@ -142,17 +210,36 @@ class Engine:
                 self.build = json.loads(raw)
             except ValueError:
                 self.build = {"raw": raw}
+        self.reserve = reply_reserve(self.build)
 
     def stats(self):
         """(decode cycles, drafted tokens, accepted drafts) since the load, or None (a library without mk_stats)"""
+        if self._stats2:
+            out = (ctypes.c_longlong * 3)()
+            if self.L.mk_stats2(self.h, out, 3) == 3:
+                return out[0], out[1], out[2]
         if not self._stats:
             return None
         c, d, a = ctypes.c_long(), ctypes.c_long(), ctypes.c_long()
         self.L.mk_stats(self.h, ctypes.byref(c), ctypes.byref(d), ctypes.byref(a))
         return c.value, d.value, a.value
 
+    def pinned_bytes(self):
+        """the page-locked host memory the process holds through the library now, bytes (the token table, the checkpoint
+        pool, the host store's chunks, the slots' checkpoints, ...: mk_stats2's out[6]; host counters, any thread), or
+        None (a library without mk_stats2)"""
+        if not self._stats2:
+            return None
+        out = (ctypes.c_longlong * 7)()
+        return out[6] if self.L.mk_stats2(self.h, out, 7) == 7 else None
+
+    def pinned_mib(self):
+        """pinned_bytes in MiB (one decimal), or None"""
+        b = self.pinned_bytes()
+        return None if b is None else round(b / 2**20, 1)
+
     def _err(self, what):
-        return RuntimeError(f"{what}: {self.L.mk_last_error().decode()}")
+        return RuntimeError(f"{what}: {self.L.mk_last_error().decode(errors='replace')}")
 
     def chat_template(self):
         n = self.L.mk_chat_template(self.h, None, 0)
@@ -160,11 +247,14 @@ class Engine:
         self.L.mk_chat_template(self.h, buf, n)
         return buf.raw[:n].decode()
 
-    def tokenize(self, text, special=True, add_special=False):
+    def tokenize(self, text, special=True, add_special=False, most=None):
         """text -> token ids. special: the text of control tokens (<|im_start|>, ...) becomes those tokens, else plain text;
         add_special: the vocabulary's BOS / EOS where it adds them (llama_tokenize's parse_special / add_special;
-        other than the defaults they need mk_tokenize2: ValueError without it)"""
+        other than the defaults they need mk_tokenize2: ValueError without it). most: a text whose first pass counts
+        more tokens is ContextOverflow(count, most) there, without the second pass (a prompt that cannot fit)"""
         b = text.encode()
+        if len(b) > 2 ** 31 - 1:  # (the C API takes the length as an int)
+            raise BadRequest(f"a prompt text of {len(b):,} bytes: the tokenizer takes at most 2 GiB")
         if special and not add_special:
             def run(out, cap):
                 return self.L.mk_tokenize(self.h, b, len(b), out, cap)
@@ -173,16 +263,18 @@ class Engine:
                 return self.L.mk_tokenize2(self.h, b, len(b), out, cap, int(add_special), int(special))
         else:
             raise ValueError("parse_special false / add_special need a newer libqwen38mk (mk_tokenize2)")
-        cap = min(len(b) + 16, 1 << 20)  # (a longer text is tokenized twice: the first call returns its count)
+        cap = min(len(b) + 16, TOKENIZE_IDS)  # (a longer text is tokenized twice: the first call returns its count)
         out = (ctypes.c_int * cap)()
         n = run(out, cap)
         if -2 ** 31 < n < 0:  # (-count: a longer buffer; INT_MIN: an error)
+            if most is not None and -n > most:
+                raise ContextOverflow(-n, most)
             cap = -n
             out = (ctypes.c_int * cap)()
             n = run(out, cap)
         if n < 0:
             raise self._err("tokenize")
-        return list(out[:n])
+        return ints(out, n)
 
     def controls(self):
         """{text: id} of the vocabulary's control (and unknown) tokens: the ones whose text tokenize(special=False) keeps
@@ -208,8 +300,20 @@ class Engine:
             if -2 ** 31 < n < 0:  # (-size: a longer piece, read again into its size, as tokenize does; INT_MIN: an error)
                 buf = ctypes.create_string_buffer(-n)
                 n = self.L.mk_piece(self.h, tok, buf, -n)
-            p = self._pieces[tok] = buf.raw[:max(n, 0)]
+            p = buf.raw[:max(n, 0)]
+            if n >= 0:  # (an error, INT_MIN, is not kept: the next call asks the library again)
+                self._pieces[tok] = p
         return p
+
+    def longest_piece(self):
+        """the byte length of the vocabulary's longest token piece, as piece() gives it (a control token's text too): the
+        most text a token of tokenize() stands for. 0 without mk_n_vocab. One call per token id (a 152k vocabulary:
+        ~0.17 s), no piece kept."""
+        buf, most = ctypes.create_string_buffer(256), 0
+        for t in range(self.n_vocab):
+            n = self.L.mk_piece(self.h, t, buf, 256)
+            most = max(most, -n if -2 ** 31 < n < 0 else n)  # (-size: longer than the buffer; INT_MIN: an error)
+        return most
 
     def is_eog(self, tok):
         return bool(self.L.mk_is_eog(self.h, tok))
@@ -223,7 +327,7 @@ class Engine:
     def cancel_when(self, gone, every=0.05):
         """runs the block (a prefill call) next to a watcher thread that polls gone() every `every` seconds: once it
         returns True, the engine stops the prefill at its next chunk boundary (mk_cancel: a host flag) and the call
-        raises PrefillCancelled, with the engine back at its last checkpoint before the prefill"""
+        raises PrefillCancelled, with the engine back at the newest checkpoint the prefill neither saved nor evicted"""
         if not self._cancel or gone is None:
             yield
             return
@@ -264,7 +368,7 @@ class Engine:
     def prefill(self, toks, ck_at=-1, cks=(), images=()):
         """cks: more checkpoint positions (absolute; the engine moves them onto its scan grid), ck_at stays exact.
         images: (pos, nx, ny, rows address) of each image the fed positions overlap (absolute positions)"""
-        arr = (ctypes.c_int * len(toks))(*toks)
+        arr = c_ints(toks)
         if images:
             k = len(images)
             ca = (ctypes.c_int * max(len(cks), 1))(*cks)
@@ -277,7 +381,7 @@ class Engine:
         else:
             r = self.L.mk_prefill_ck(self.h, arr, len(toks), ck_at)
         if r == -2:  # (mk_cancel)
-            raise PrefillCancelled(self.L.mk_last_error().decode())
+            raise PrefillCancelled(self.L.mk_last_error().decode(errors="replace"))
         if r < 0:
             raise self._err("prefill")
         return r
@@ -300,7 +404,7 @@ class Engine:
         n = self.L.mk_sequence(self.h, None, 0)
         out = (ctypes.c_int * max(n, 1))()
         self.L.mk_sequence(self.h, out, n)
-        return list(out[:n])
+        return ints(out, n)
 
     def committed(self):
         return self.L.mk_committed(self.h)
@@ -433,7 +537,7 @@ class Engine:
         """slot <- the prompt and its sampling, reusing what the slot's sequence has (truncated at the divergence, else
         back to its newest checkpoint before it, else from scratch); returns the reused tokens: slot_prefill feeds the
         rest"""
-        arr = (ctypes.c_int * len(toks))(*toks)
+        arr = c_ints(toks)
         r = self.L.mk_slot_begin2(self.h, slot, arr, len(toks), temp, top_p, top_k, min_p, seed, 0, 0)
         if r < 0:
             raise self._err("slot prompt")
@@ -441,14 +545,36 @@ class Engine:
 
     def slot_prefill(self, slot, budget):
         """feeds up to `budget` of the slot's prompt tokens; returns how many are left (0: the slot decodes from the next
-        cycle on, which emits its first token). Budget 0: the rest is abandoned (the slot keeps what was fed)"""
+        cycle on, which emits its first token). Budget 0: the rest is abandoned (the slot keeps what was fed).
+        PrefillCancelled: mk_cancel (cancel_when) stopped it at a chunk boundary, the slot is back at the newest
+        checkpoint the call neither saved nor evicted (slot_sequence)"""
         r = self.L.mk_slot_prefill(self.h, slot, budget)
+        if r == -2:
+            raise PrefillCancelled(self.L.mk_last_error().decode(errors="replace"))
         if r < 0:
             raise self._err("slot prefill")
         return r
 
+    def slot_sequence(self, slot):
+        """the slot's tokens as the engine holds them"""
+        n = self.L.mk_slot_sequence(self.h, slot, None, 0)
+        if n < 0:
+            raise self._err("slot sequence")
+        out = (ctypes.c_int * max(n, 1))()
+        n = self.L.mk_slot_sequence(self.h, slot, out, n)
+        if n < 0:
+            raise self._err("slot sequence")
+        return ints(out, n)
+
     def _slot_tokens(self, n, out, cnt):
         return [list(out[i * self.SLOT_PER:i * self.SLOT_PER + cnt[i]]) for i in range(n)]
+
+    def slot_stats(self, slot):
+        """(decode cycles, drafted tokens, accepted drafts) of the slot since slots_open"""
+        c, d, a = ctypes.c_long(), ctypes.c_long(), ctypes.c_long()
+        if self.L.mk_slot_stats(self.h, slot, ctypes.byref(c), ctypes.byref(d), ctypes.byref(a)) < 0:
+            raise self._err("slot stats")
+        return c.value, d.value, a.value
 
     def slots_step(self, slots):
         """one engine cycle of the slots (one batched launch; a lone slot: the solo megakernel): the tokens each one

@@ -2,7 +2,7 @@
 import json
 import re
 
-from mk_chat import stop_strings
+from mk_chat import json_loads, stop_strings
 from mk_errors import BadRequest
 
 
@@ -128,7 +128,7 @@ def anthropic_to_chat(body, notes=None, mid_system=True):
             continue
         if not isinstance(content, list):
             raise BadRequest("message content: a string or an array of content blocks")
-        parts, calls, results, thinking = [], [], [], ""
+        parts, calls, results, thinking = [], [], [], []  # (thinking: its blocks' texts, joined below)
         for b in content:
             if not isinstance(b, dict):
                 raise BadRequest("message content: content blocks must be objects")
@@ -138,7 +138,7 @@ def anthropic_to_chat(body, notes=None, mid_system=True):
             elif t == "image":
                 parts.append({"type": "image_url", "image_url": {"url": _anthropic_image(b.get("source"))}})
             elif t == "thinking":
-                thinking += str(b.get("thinking") or "")
+                thinking.append(str(b.get("thinking") or ""))
             elif t == "redacted_thinking":
                 pass
             elif t == "tool_use":
@@ -147,6 +147,9 @@ def anthropic_to_chat(body, notes=None, mid_system=True):
             elif t == "tool_result":
                 results.append({"role": "tool", "tool_call_id": str(b.get("tool_use_id") or ""),
                                 "content": _tool_result(b.get("content"), notes)})
+                if b.get("is_error"):
+                    notes.append(("anthropic-tool-error", "Anthropic tool_result is_error is not passed to the model (the "
+                                  "chat template has no field for it, as in llama-server): the result's text is"))
             elif t == "document":
                 text = _anthropic_document(b, notes)
                 if text is not None:
@@ -154,6 +157,7 @@ def anthropic_to_chat(body, notes=None, mid_system=True):
             else:  # (server tool blocks, search results, container uploads, ...)
                 _skipped_block(t, notes)
         msgs += results
+        thinking = "".join(thinking)
         if parts or calls or thinking:
             nm = {"role": role, "content": parts[0]["text"] if len(parts) == 1 and parts[0]["type"] == "text"
                   else (parts or "")}
@@ -165,6 +169,9 @@ def anthropic_to_chat(body, notes=None, mid_system=True):
     if body["messages"] and body["messages"][-1]["role"] == "assistant":
         notes.append(("anthropic-prefill", "an Anthropic request that ends with an assistant message (a prefill) is not "
                       "continued: the message is rendered as a finished turn and the reply starts a new one"))
+    oc = body.get("output_config")
+    if isinstance(oc, dict) and oc.get("effort") is not None and not isinstance(oc["effort"], str):
+        raise BadRequest("output_config.effort: a string (low, medium, high or max)")
     for k, why in IGNORED_FIELDS.items():
         v = body.get(k)
         if v is not None and not (k == "output_config" and isinstance(v, dict) and set(v) <= {"effort"}
@@ -213,13 +220,14 @@ def anthropic_to_chat(body, notes=None, mid_system=True):
     if body.get("mcp_servers"):
         raise BadRequest("mcp_servers: not supported (the client runs its tools)")
     think = body.get("thinking")
+    if body.get("chat_template_kwargs") is not None and not isinstance(body["chat_template_kwargs"], dict):
+        raise BadRequest("chat_template_kwargs: an object")
     kw = dict(body.get("chat_template_kwargs") or {})
     if think is not None and not (isinstance(think, dict) and think.get("type") in ("enabled", "adaptive", "disabled")):
         raise BadRequest("thinking: {\"type\": \"enabled\" | \"adaptive\" | \"disabled\"}")
     kw.setdefault("enable_thinking", bool(think) and think["type"] != "disabled")
-    oc = body.get("output_config")
     eff = EFFORT.get(oc.get("effort")) if isinstance(oc, dict) else None
-    if eff and kw["enable_thinking"]:  # (chat_template_kwargs' reasoning_effort wins, as on the chat route)
+    if eff and kw["enable_thinking"]:  # (over chat_template_kwargs' reasoning_effort, as on the chat route: render)
         out["reasoning_effort"] = eff
     if think and think["type"] != "disabled" and think.get("budget_tokens") is not None:
         notes.append(("anthropic-thinking-budget", "Anthropic thinking.budget_tokens is not enforced: the reasoning ends "
@@ -228,9 +236,10 @@ def anthropic_to_chat(body, notes=None, mid_system=True):
     return out
 
 
-def anthropic_stop_reason(finish, stop_word):
+def anthropic_stop_reason(finish, stop_word, context_full=False):
+    """context_full: the reply was cut by the context, not by max_tokens (Anthropic's model_context_window_exceeded)"""
     if finish == "length":
-        return "max_tokens"
+        return "model_context_window_exceeded" if context_full else "max_tokens"
     if finish == "tool_calls":
         return "tool_use"
     return "stop_sequence" if stop_word is not None else "end_turn"
@@ -244,7 +253,7 @@ def anthropic_usage(usage):
 
 def anthropic_tool_use(call):
     try:
-        args = json.loads(call["function"]["arguments"])
+        args = json_loads(call["function"]["arguments"])
     except ValueError:
         args = {}
     return {"type": "tool_use", "id": "toolu_" + call["id"].removeprefix("call_"), "name": call["function"]["name"],

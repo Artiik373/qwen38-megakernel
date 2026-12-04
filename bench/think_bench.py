@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Reasoning-mode benchmark under open-jet's Qwen3.8 thinking preset (temperature 1.0, top_p 0.95,
 top_k 20, thinking on with the chat template's default xhigh effort): llama.cpp llama-server with
-open-jet's flags vs the megakernel.  Both get the identically rendered prompt.
+open-jet's flags vs the megakernel.  Both get the identically rendered prompt.  The 'all' row is token-weighted: the
+runs' tokens (the first one included, as llama-server's predicted_n counts it) over their decode time.
 
   python3 bench/think_bench.py [--seeds 2] [-n 1024] [--output results.json]
 
@@ -81,7 +82,8 @@ def positive_int(value):
     return n
 
 
-def run_llama(prompts, seeds, n, model=MODEL, llama_server=LLAMA_SERVER, gpu=None, context=16384):
+def run_llama(prompts, seeds, n, model=None, llama_server=None, gpu=None, context=16384):
+    model, llama_server = model or MODEL, llama_server or LLAMA_SERVER  # the module paths as set when called
     port = 8094
     # Do not mistake another shared-host server's health endpoint for our own.
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
@@ -124,7 +126,8 @@ def run_llama(prompts, seeds, n, model=MODEL, llama_server=LLAMA_SERVER, gpu=Non
                     raise RuntimeError(f"llama-server exited with status {proc.returncode}")
                 t = r["timings"]
                 res[(i, s)] = dict(n=t["predicted_n"], tps=t["predicted_per_second"],
-                                   seconds=t["predicted_ms"] / 1000, timings=t,
+                                   sec=t["predicted_n"] / t["predicted_per_second"],  # (= its predicted_ms)
+                                   timings=t,
                                    acc=(t.get("draft_n_accepted", 0), t.get("draft_n", 0)))
                 print(f"[llama] p{i} seed{s}: {t['predicted_n']} tok, {t['predicted_per_second']:.1f} tok/s, "
                       f"drafts {t.get('draft_n_accepted')}/{t.get('draft_n')}", flush=True)
@@ -139,7 +142,8 @@ def run_llama(prompts, seeds, n, model=MODEL, llama_server=LLAMA_SERVER, gpu=Non
     return res
 
 
-def run_mk(prompts, seeds, n, d, model=MODEL, megakernel=MK, gpu=None, kv="auto", context=16384):
+def run_mk(prompts, seeds, n, d, model=None, megakernel=None, gpu=None, kv="auto", context=16384):
+    model, megakernel = model or MODEL, megakernel or MK  # the module paths as set when called
     res = {}
     for i, p in enumerate(prompts):
         f = os.path.join(TMP, f"p{i}.txt")
@@ -153,13 +157,18 @@ def run_mk(prompts, seeds, n, d, model=MODEL, megakernel=MK, gpu=None, kv="auto"
             m = re.search(r"decode (\d+) tok in ([\d.]+) s = ([\d.]+) tok/s.*accepted (\d+)/(\d+).*?([\d.]+) tok/cycle", out)
             if not m:
                 raise RuntimeError(out[-2000:])
-            # The first generated token belongs to prefill, not the timed decode.
-            res[(i, s)] = dict(n=int(m.group(1)), generated_n=int(m.group(1)) + 1,
-                               seconds=float(m.group(2)), tps=float(m.group(3)),
+            # n: the reply's tokens with the first (the prefill's), as llama-server's predicted_n; sec: the CLI's decode
+            # time (the decode line's count leaves the first token out: decoded_n)
+            dec, tps = int(m.group(1)), float(m.group(3))
+            res[(i, s)] = dict(n=dec + 1, decoded_n=dec, tps=tps, sec=float(m.group(2)),
                                acc=(int(m.group(4)), int(m.group(5))), tpc=float(m.group(6)), stderr=out)
             print(f"[mk d={d}] p{i} seed{s}: {m.group(1)} tok, {float(m.group(3)):.1f} tok/s, {m.group(6)} tok/cycle",
                   flush=True)
     return res
+
+
+def tok_weighted(r):  # total tokens / total decode time
+    return sum(v["n"] for v in r.values()) / sum(v["sec"] for v in r.values())
 
 
 def main():
@@ -189,7 +198,7 @@ def main():
                         prompt_count=len(prompts), llama_draft_max=2, megakernel_drafts=[3, 4], draft_vocab=DV,
                         llama_kv="q8_0", megakernel_kv=args.kv,
                         timing_scope="decode only; megakernel first token is in prefill",
-                        aggregation="per-prompt arithmetic mean over all seeds; total decode tokens / total decode seconds")
+                        aggregation="per-prompt arithmetic mean over all seeds; total tokens (the first included, as llama-server's predicted_n) / total decode seconds")
         settings["cuda_environments"] = {
             name: {k: env.get(k) for k in ("CUDA_DEVICE_ORDER", "CUDA_VISIBLE_DEVICES")}
             for name, env in (("llama", gpu_env(args.llama_gpu)), ("megakernel", gpu_env(args.megakernel_gpu)))
@@ -202,9 +211,6 @@ def main():
             json.dump(dict(settings=settings, prompts=prompts, rendered_prompts=[render(p) for p in prompts],
                            samples=samples), output, indent=2, allow_nan=False)
             output.write("\n")
-
-    def tok_weighted(r):  # total tokens / total time
-        return sum(v["n"] for v in r.values()) / sum(v["seconds"] for v in r.values())
 
     print("\n## Thinking mode, open-jet sampling preset (decode tok/s, mean over seeds)\n")
     print("| prompt | llama.cpp (MTP 2) | megakernel -d 3 | megakernel -d 4 |\n|---|---|---|---|")

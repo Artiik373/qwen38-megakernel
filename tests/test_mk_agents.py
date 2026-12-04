@@ -2,8 +2,10 @@
 slot API whose replies depend on the prompt and its sampling only, as the real engine's do (a slot decodes as it does
 alone), while how many tokens each cycle emits depends on how many slots decode together (as the real depth policy)."""
 import http.client
+import io
 import json
 import socket
+import sys
 import threading
 import time
 import types
@@ -148,6 +150,75 @@ class _SlotEngine:
         finally:
             self._busy.release()
 
+    def slot_sequence(self, slot):
+        self._enter()
+        try:
+            return list(self.seqs.get(slot, []))
+        finally:
+            self._busy.release()
+
+
+class _ChunkedSlotEngine(_SlotEngine):
+    """_SlotEngine whose prompt calls run in engine chunks of `cap` tokens, chunk_s seconds each, and, as the engine does,
+    stop between two of them once mk_cancel(h, 1) was called (the real Engine.cancel_when over a fake library): the slot
+    goes back to its checkpoint before the call (one per slot, before its last completed prompt's last token; none: 0)
+    and the prompt's rest is queued again"""
+
+    def __init__(self, mk, cap=64, chunk_s=0.05, **kw):
+        super().__init__(**kw)
+        self.mk, self.cap, self.chunk_s = mk, cap, chunk_s
+        self.flag, self.chunks_run, self.cancelled, self.ck = 0, 0, 0, {}
+        self._cancel, self.h = True, None
+        self.L = types.SimpleNamespace(mk_cancel=self._mk_cancel)
+
+    def _mk_cancel(self, h, on):
+        self.flag = on
+        return 0
+
+    def cancel_when(self, gone, every=0.05):
+        return self.mk.Engine.cancel_when(self, gone, every)
+
+    def slot_prefill(self, slot, budget):
+        self._enter()
+        try:
+            for c in range(0, min(budget, len(self.pend[slot])), self.cap):
+                if c and self.flag:
+                    seq = self.seqs[slot]
+                    kept = self.ck.get(slot, 0) if self.ck.get(slot, 0) <= len(seq) else 0
+                    self.seqs[slot], self.pend[slot] = seq[:kept], seq[kept:] + self.pend[slot]
+                    self.cancelled += 1
+                    self.calls.append(("cancelled", slot, kept))
+                    raise self.mk.PrefillCancelled("test")
+                time.sleep(self.chunk_s)
+                self.chunks_run += 1
+            left = self._feed(slot, budget)
+            if budget > 0 and not left:
+                self.ck[slot] = self.plen[slot] - 1
+            return left
+        finally:
+            self._busy.release()
+
+
+class _StatsSlotEngine(_SlotEngine):
+    """with mk_slot_stats: each slot's decode cycles, drafted tokens (3 per cycle) and accepted ones (its tokens but one)"""
+    slot_stats_ok = True
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.st = {}
+
+    def _step(self, slots):
+        firsts = {s for s in slots if self.first[s] is not None}  # (a prefill's token: no cycle of its own)
+        out = super()._step(slots)
+        for s, toks in zip(slots, out):
+            if s not in firsts and toks:
+                c, d, a = self.st.get(s, (0, 0, 0))
+                self.st[s] = (c + 1, d + 3, a + len(toks) - 1)
+        return out
+
+    def slot_stats(self, slot):
+        return self.st.get(slot, (0, 0, 0))
+
 
 def _slot_server(mk, eng, n=4, ctx=4096):
     srv = object.__new__(mk.SlotServer)
@@ -231,6 +302,30 @@ def _chat(text, **kw):
             "max_tokens": 400, "temperature": 0, **kw}
 
 
+class CommonPrefixTests(unittest.TestCase):
+    """common_prefix (the --agents admission, Server.resume_point) counts what a loop over the tokens counts"""
+
+    def test_the_count_of_a_loop(self) -> None:
+        mk = _load_mk_server()
+
+        def loop(a, b):
+            n = 0
+            for x, y in zip(a, b):
+                if x != y:
+                    break
+                n += 1
+            return n
+        k = mk.PREFIX_CHUNK
+        base = [(i * 7919) % 248_320 for i in range(3 * k + 17)]
+        for at in (0, 1, k - 1, k, k + 1, 2 * k, 3 * k + 16, None):
+            b = list(base)
+            if at is not None:
+                b[at] += 1
+            for a2, b2 in ((base, b), (b, base), (base, b[:k + 3]), (base[:2 * k], b), (base, []), ([], b), (base, b + [5])):
+                self.assertEqual(mk.common_prefix(a2, b2), loop(a2, b2), (at, len(a2), len(b2)))
+        self.assertEqual(mk.common_prefix((1, 2, 3), [1, 2, 4]), 2)  # (any two sequences, as the loop takes them)
+
+
 class AgentsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -279,6 +374,34 @@ class AgentsTests(unittest.TestCase):
         self.assertGreaterEqual(eng.max_batch, 2)
         self.assertEqual(eng.threads, {"mk-slots"})  # (the engine runs on the scheduler's thread only)
         self.assertFalse(eng.overlap)
+        self.idle(srv)
+
+    def test_the_console_lines_have_the_shape_of_one_request_at_a_time(self) -> None:
+        """each request's prompt line names its slot and what that slot shared with the prompt, as the server without
+        --agents names what its one sequence shared; the reply line has the draft acceptance of the request's own
+        cycles, counted by the engine per slot"""
+        eng = _StatsSlotEngine()
+        srv, http_ = self.serve(eng)
+        first = _chat("first question")
+        again = dict(first, messages=first["messages"] + [{"role": "assistant", "content": "ok"},
+                                                          {"role": "user", "content": "more"}])
+        err = io.StringIO()
+        with unittest.mock.patch.object(sys, "stderr", err), unittest.mock.patch.object(self.mk, "CON", self.mk.Console()):
+            for body in (first, again):
+                self.assertEqual(http_.post(body)[0], 200)
+        lines = [ln.split(" ", 2)[2] for ln in err.getvalue().splitlines() if ln.startswith("[mk-server] ")]
+        prompts = [ln for ln in lines if " prompt: " in ln]
+        replies = [ln for ln in lines if " reply: " in ln]
+        self.assertEqual((len(prompts), len(replies)), (2, 2), lines)
+        queue = r"(, after [\d.]+ s in the queue)?"
+        self.assertRegex(prompts[0], r"^#\d+ prompt: 0 cached \+ \d+ prefilled in [\d.]+ s( = [\d,]+ tok/s)? \| "
+                                     r"nothing cached in slot \d" + queue + "$")
+        self.assertRegex(prompts[1], r"^#\d+ prompt: [1-9][\d,]* cached \+ \d+ prefilled .* \| the prompt matches [\d,]+ of "
+                                     r"the [\d,]+ cached tok in slot \d: (continued from there|resumed at the checkpoint at "
+                                     r"[\d,]+)" + queue + "$")
+        for ln in replies:
+            self.assertRegex(ln, r"^#\d+ reply: \d+ tok in [\d.]+ s = [\d.]+ tok/s \| [\d.]+ tok/cycle, \d+% of [\d,]+ drafts "
+                                 r"accepted \| answer \d+ \| finish stop \| request [\d.]+ s$")
         self.idle(srv)
 
     def test_anthropic_and_tools_concurrent(self) -> None:
@@ -372,27 +495,54 @@ class AgentsTests(unittest.TestCase):
         self.assertEqual((s.mix, s.chunk, s.solo), (128, 512, 1024))
         self.idle(srv)
 
+    def test_slot_prefill_chunk_line(self) -> None:
+        """MK_VERBOSE: one line names the tokens fed per call while no slot decodes (MK_PF_SOLO), in the form of the
+        engine's line for MK_PF_CAP (the exactness agents leg requires it); none without MK_VERBOSE"""
+        for verbose, solo, want in (
+                (True, "100 ", ["[mk] slot prefill chunk: 100 tokens (MK_PF_SOLO 100)"]),
+                (True, "", ["[mk] slot prefill chunk: 0 tokens (MK_PF_SOLO 0: the whole prompt in one call)"]),
+                (False, "100", [])):
+            with unittest.mock.patch.dict("os.environ", {"MK_PF_SOLO": solo}), \
+                    unittest.mock.patch.object(self.mk, "VERBOSE", verbose), \
+                    unittest.mock.patch.object(self.mk.CON, "line") as line:
+                self.mk.SlotScheduler(_SlotEngine(), 1, 4096)
+            self.assertEqual([c.args[0] for c in line.call_args_list], want, (verbose, solo))
+
     def test_follow_up_goes_back_to_its_slot(self) -> None:
         eng = _SlotEngine()
         srv, http_ = self.serve(eng, n=3)
         convs = [_chat(f"conversation {k}: tell me something") for k in range(3)]
-        first = self.run_all(http_, [("/v1/chat/completions", c) for c in convs])
+        bodies = convs
+        replies = self.run_all(http_, [("/v1/chat/completions", c) for c in convs])
+        self.idle(srv)
         turn1 = len(srv.render(convs[0])[0])  # (the fake tokenizer: one token per character)
-        follow = [dict(c, messages=c["messages"] + [{"role": "assistant", "content": f[0]},
-                                                    {"role": "user", "content": "and then?"}])
-                  for c, f in zip(convs, first)]
-        eng.calls.clear()
-        out = self.run_all(http_, [("/v1/chat/completions", f) for f in follow])
-        # each follow-up went back to its conversation's slot: it reaches past the first prompt into the reply (the
-        # reply's tokens are the fake engine's own ids, never the prompt's), so the slot is first taken back inside the
-        # first prompt (exact reuse: never the decoded rows), then the follow-up reuses that: another slot would give
-        # only the system message and "conversation "
-        begins = [c for c in eng.calls if c[0] == "begin"]
-        self.assertEqual(len(begins), 6)
-        for a, b in zip(begins[::2], begins[1::2]):
-            self.assertEqual((a[1], a[2], b[2]), (b[1], turn1 - 1, turn1 - 1))
-        ref = self.alone(http_, [("/v1/chat/completions", f) for f in follow])
-        self.assertEqual(out, ref)
+        held = [[ord(ch) for ch in srv.render(c)[0]] for c in convs]
+        slot_of = [next(s for s in range(3) if srv.sched.seq[s][:turn1] == h) for h in held]
+        self.assertEqual(sorted(slot_of), [0, 1, 2])
+        # two rounds of follow-ups, one at a time: the conversation in the highest slot first, then the one in the
+        # lowest. Every slot is free at each request, so a scheduler that takes a slot without looking at the prompt
+        # (the lowest, the highest, the one freed first or last) sends a follow-up of one round to another one's slot
+        for order in (sorted(range(3), key=lambda k: -slot_of[k]), sorted(range(3), key=lambda k: slot_of[k])):
+            follow = [dict(b, messages=b["messages"] + [{"role": "assistant", "content": r[0]},
+                                                        {"role": "user", "content": "and then?"}])
+                      for b, r in zip(bodies, replies)]
+            last = [len(srv.render(b)[0]) for b in bodies]
+            eng.calls.clear()
+            out = [None] * 3
+            for k in order:
+                out[k] = self.run_all(http_, [("/v1/chat/completions", follow[k])])[0]
+            # each follow-up went back to its conversation's slot: it reaches past the last prompt into the reply (the
+            # reply's tokens are the fake engine's own ids, never the prompt's), so the slot is first taken back inside
+            # the last prompt (exact reuse: never the decoded rows), then the follow-up reuses that: another slot would
+            # give only the system message and "conversation "
+            begins = [c for c in eng.calls if c[0] == "begin"]
+            self.assertEqual(len(begins), 6)
+            for k, a, b in zip(order, begins[::2], begins[1::2]):
+                self.assertEqual((a[1], b[1], a[2], b[2]), (slot_of[k], slot_of[k], last[k] - 1, last[k] - 1), order)
+            # (another server, where nothing is cached: the replies after the reuse are the replies)
+            fresh = self.serve(_SlotEngine(), n=3)[1]
+            self.assertEqual(out, self.alone(fresh, [("/v1/chat/completions", f) for f in follow]))
+            bodies, replies = follow, out
         self.idle(srv)
 
     def test_no_reuse_of_decoded_rows_without_exact(self) -> None:
@@ -441,6 +591,13 @@ class AgentsTests(unittest.TestCase):
         r = _reply_of("/v1/chat/completions", body, *http_.post(body))
         self.assertEqual(r[3], "length")
         self.assertLess(r[4], 600 - 380 - 16)
+        # /v1/messages: the reply the slot's context cut says so, a reply beside it ends as its own did
+        anth = {"model": "m", "max_tokens": 4000, "temperature": 0}
+        reqs = [("/v1/messages", dict(anth, messages=body["messages"][1:])),
+                ("/v1/messages", dict(anth, messages=[{"role": "user", "content": "hello there"}])),
+                ("/v1/messages", dict(anth, stream=True, messages=body["messages"][1:]))]
+        self.assertEqual([o[1] for o in self.run_all(http_, reqs)],
+                         ["model_context_window_exceeded", "end_turn", "model_context_window_exceeded"])
         status, data = http_.post(_chat("y" * 700))
         self.assertEqual(status, 400)
         self.assertEqual(json.loads(data)["error"]["n_ctx"], 600)
@@ -509,6 +666,85 @@ class AgentsTests(unittest.TestCase):
         self.assertIn(("abandon", 0), eng.calls)
         self.assertEqual([c for c in eng.calls if c[0] == "begin"], [("begin", 0, 0)])  # (b never reached the engine)
         self.assertEqual(sched.seq[0], list(range(100, 300))[:200 - a.left])  # (what the slot keeps)
+
+    def test_a_client_leaving_stops_its_solo_prefill(self) -> None:
+        """no slot decodes: a prompt goes to the engine in one call (MK_PF_SOLO=0); its client leaving stops that call at
+        the engine's next chunk (mk_cancel from a watcher thread), so a request that waited meanwhile gets a slot at once"""
+        eng = _ChunkedSlotEngine(self.mk)
+        srv, http_ = self.serve(eng, n=2)
+        body = json.dumps(_chat("summarise: " + "lorem ipsum " * 300)).encode()  # (one call of ~57 chunks: ~2.9 s)
+        s = socket.create_connection(("127.0.0.1", http_.port), timeout=10)
+        s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                  b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+        t0 = time.time()
+        while eng.chunks_run < 3:
+            self.assertLess(time.time() - t0, 5)
+            time.sleep(0.005)
+        out = [None]
+        th = threading.Thread(target=lambda: out.__setitem__(0, http_.post(_chat("short one"))))
+        th.start()  # (it waits in the queue: the scheduler is inside the call)
+        time.sleep(0.1)
+        t1 = time.time()
+        s.close()
+        th.join(10)
+        took = time.time() - t1
+        self.assertEqual(out[0][0], 200)
+        self.assertEqual(eng.cancelled, 1, "the prefill ran on after its client left")
+        self.assertLess(eng.chunks_run, 20)
+        self.assertLess(took, 1.5)  # (the request's and the watcher's polls, the chunk in progress, then its own reply)
+        self.assertEqual(eng.flag, 0)  # (cleared after the call)
+        self.idle(srv)
+        t0 = time.time()
+        while srv.counters()["requests_cancelled"] != 1:
+            self.assertLess(time.time() - t0, 5)
+            time.sleep(0.01)
+
+    def test_a_cancelled_prompt_leaves_its_slot_as_the_engine_holds_it(self) -> None:
+        """a cancelled call takes the slot back to its checkpoint before the call (here the one inside the conversation's
+        last prompt): the scheduler matches the next prompt against that sequence, and the client's retry goes back to
+        the slot and reuses all of it"""
+        eng = _ChunkedSlotEngine(self.mk)
+        srv = _slot_server(self.mk, eng, n=2)
+        sched, sp = srv.sched, (0.0, 1.0, 32, 0.0, 1)
+
+        def run(toks, gone=lambda: False):
+            job = sched.submit(toks, sp, 4)
+            try:
+                reused = job.prompt(gone)[1]
+                while job.step():
+                    pass
+                return job, reused
+            finally:
+                job.close()
+        first = list(range(100, 400))
+        a = run(first)[0]
+        follow = first + list(range(1000, 4000))  # (a new turn of 3,000 tokens: one call of 47 chunks)
+        left, err = threading.Event(), []
+
+        def leave():
+            try:
+                run(follow, left.is_set)
+            except self.mk.PrefillCancelled as e:
+                err.append(e)
+        th = threading.Thread(target=leave)
+        n0 = eng.chunks_run
+        th.start()
+        t0 = time.time()
+        while eng.chunks_run < n0 + 3:
+            self.assertLess(time.time() - t0, 5)
+            time.sleep(0.005)
+        left.set()
+        th.join(10)
+        self.assertEqual(len(err), 1)
+        self.idle(srv)
+        self.assertIn(("cancelled", a.slot, 299), eng.calls)  # (the checkpoint before the first prompt's last token)
+        self.assertEqual((sched.seq[a.slot], sched.held[a.slot]), (follow[:299], 299))
+        eng.calls.clear()
+        eng.chunk_s = 0.0
+        b, reused = run(follow)
+        self.assertEqual((b.slot, reused), (a.slot, 299))
+        self.assertEqual([c for c in eng.calls if c[0] == "begin"], [("begin", a.slot, 299)])
+        self.idle(srv)
 
     def test_engine_error_reaches_its_requests(self) -> None:
         eng = _SlotEngine()

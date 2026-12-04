@@ -1,18 +1,21 @@
 """API completeness of server/mk_server.py without a GPU:
 tool calls whose values hold tool-call markup, tool-call arguments streamed as they are generated (OpenAI and Anthropic
 shapes, the official SDKs' stream accumulators when installed), Anthropic typed tools and unknown blocks, the context
-overflow error, reasoning format and template defaults, llama-server's extra request fields, chunked request bodies."""
+overflow error, reasoning format and template defaults, llama-server's extra request fields, streams that open when the
+prompt's processing starts and keep alive through it, chunked request bodies."""
 import base64
 import http.client
 import io
 import json
+import os
 import socket
 import sys
 import time
+import types
 import unittest
 from unittest import mock
 
-from test_mk_server import (CALL, ROOT, TEMPLATE, TOOLS, _FakeVisionLib, _HttpCase, _ScriptEngine, _load_mk_server, _request,
+from test_mk_server import (ROOT, TEMPLATE, TOOLS, _FakeVisionLib, _HttpCase, _ScriptEngine, _load_mk_server, _request,
                             _sse, _sse_events)
 
 WRITE = [{"type": "function", "function": {"name": "write", "parameters": {"type": "object", "properties": {
@@ -115,6 +118,69 @@ class ToolCallParserTests(unittest.TestCase):
         self.assertIn(', "mode": 12345', frags)  # (the integer whole, at its end)
         self.assertEqual(frags[-1], "}")
 
+    def test_schema_types(self) -> None:
+        """the JSON types a parameter's schema allows, as llama.cpp's common_chat_schema reads them"""
+        mk = self.mk
+        S, N, B, I, F, A, O = mk.T_STRING, mk.T_NULL, mk.T_BOOL, mk.T_INT, mk.T_NUMBER, mk.T_ARRAY, mk.T_OBJECT
+        root = {"$defs": {"Mode": {"enum": ["r", "w"]}, "Pt": {"type": "object"},
+                          "Loop": {"anyOf": [{"$ref": "#/$defs/Loop"}, {"type": "null"}]}}, "items": [{"type": "string"}]}
+        deep = {"type": "string"}
+        for _ in range(200):
+            deep = {"anyOf": [deep]}
+        cases = [({"type": "string"}, S), ({"type": ["string", "null"]}, S | N),
+                 ({"anyOf": [{"type": "string"}, {"type": "null"}], "default": None}, S | N),  # (Pydantic Optional[str])
+                 ({"oneOf": [{"type": "integer"}, {"type": "string"}], "anyOf": [{"type": "null"}]}, I | S),
+                 ({"enum": ["1", "2"]}, S), ({"enum": [1, "a", None, 1.5]}, I | S | N | F), ({"const": True}, B),
+                 ({"type": "string", "enum": [None]}, N), ({"type": ["string", "null"], "const": 5}, I),
+                 ({"$ref": "#/$defs/Mode"}, S), ({"$ref": "#/$defs/Pt"}, O), ({"$ref": "#/items/0"}, S),
+                 ({"$ref": "#/$defs/Loop"}, N), ({"$ref": "#/$defs/None"}, mk.T_ANY), ({"$ref": "other.json#/x"}, mk.T_ANY),
+                 ({"allOf": [{"type": ["string", "integer"]}, {"type": ["integer", "null"]}]}, I),
+                 ({"type": "string", "allOf": [{"enum": ["a", 1]}]}, S | I), ({"type": "number"}, F | I),
+                 ({"type": "object", "allOf": [{"type": "array"}]}, A),
+                 ({"properties": {}, "allOf": [{"type": "string"}]}, O), ({"additionalProperties": {}}, O),
+                 ({"additionalProperties": True}, mk.T_ANY), ({"items": {}}, A), ({"pattern": "x"}, S),
+                 ({"format": "date-time"}, S), ({"format": "email"}, mk.T_ANY), ({}, mk.T_ANY),
+                 ({"description": "d"}, mk.T_ANY), ({"type": ""}, mk.T_ANY), ({"type": None}, mk.T_ANY),
+                 # (what llama.cpp's builder refuses: any type here)
+                 ({"type": "file"}, mk.T_ANY), ({"type": []}, mk.T_ANY), ({"type": 5}, mk.T_ANY), (True, mk.T_ANY),
+                 ({"anyOf": []}, mk.T_ANY), ({"enum": []}, mk.T_ANY), ({"format": 5}, mk.T_ANY), (deep, mk.T_ANY)]
+        for schema, want in cases:
+            self.assertEqual(mk.schema_types(schema, root), want, schema)
+
+    def test_values_are_typed_by_the_schema(self) -> None:
+        """as llama.cpp's qwen3-coder parser: only string -> the text; no string -> JSON (the text when it is not
+        JSON); string and others -> JSON only when the whole value is one of the others; no schema: any type"""
+        tools = [{"type": "function", "function": {"name": "t", "parameters": {"type": "object", "properties": {
+            "os": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "sn": {"type": ["string", "null"]},
+            "si": {"type": ["integer", "string"]}, "e": {"enum": ["1", "2"]}, "i": {"type": "integer"}, "any": {},
+            "pt": {"$ref": "#/$defs/Pt"}}, "$defs": {"Pt": {"type": "object"}}}}}]
+        cases = [("os", "1234", "1234"), ("os", "null", None), ("os", "true", "true"), ("os", "[1]", "[1]"),
+                 ("sn", "42", "42"), ("sn", "null", None), ("sn", "nullish", "nullish"),
+                 ("si", "42", 42), ("si", "1.5", 1.5), ("si", "-3e2", -300.0), ("si", "abc", "abc"), ("si", "true", "true"),
+                 ("si", "[1]", "[1]"), ("si", " 42", " 42"), ("si", "42 ", "42 "), ("si", "42\n", "42\n"),
+                 ("si", '"42"', '"42"'), ("si", "", ""), ("e", "1", "1"),
+                 ("i", "7", 7), ("i", " 7", 7), ("i", "x", "x"), ("i", "NaN", "NaN"), ("i", "-Infinity", "-Infinity"),
+                 ("any", "12", 12), ("any", "true", True), ("any", "null", None), ("any", '{"a": [1]}', {"a": [1]}),
+                 ("any", "text", "text"), ("any", '"q"', '"q"'), ("any", " 12", " 12"), ("any", "-Infinity", "-Infinity"),
+                 ("zz", "5", 5), ("zz", "five", "five"), ("pt", '{"x": 1}', {"x": 1})]
+        for key, value, want in cases:
+            text = _call("t", **{key: value})
+            whole = self.mk.ToolCallParser(tools)
+            whole.feed(text, final=True)
+            got = json.loads(whole.calls[0]["function"]["arguments"], parse_constant=self.fail)  # (no NaN / Infinity)
+            self.assertEqual(got, {key: want}, (key, value))
+            self.assertIs(type(got[key]), type(want), (key, value))
+            for n in (1, 2, 5):  # (a stream's pieces add up to the same arguments)
+                p, evs = self._events(text, tools, n)
+                self.assertEqual("".join(ev[2] for ev in evs if ev[0] == "args"), whole.calls[0]["function"]["arguments"])
+        # a value that may still be one of the other types goes out at its end; one whose first character rules them
+        # out, as it is generated
+        for key, value, streamed in (("os", "hello world", True), ("os", "nullable " * 8, False), ("si", "1" * 40 + "x", False),
+                                     ("any", "plain text", True)):
+            _, evs = self._events(_call("t", **{key: value}), tools, 2)
+            frags = [ev[2] for ev in evs if ev[0] == "args"]
+            self.assertEqual(len(frags) > 4, streamed, (value, frags))
+
 
 class ToolCallStreamTests(_HttpCase):
     """the stream's tool calls as they are generated, == the non-streamed reply's"""
@@ -151,7 +217,11 @@ class ToolCallStreamTests(_HttpCase):
 
     def test_parallel_tool_calls_false_and_stop_strings(self) -> None:
         text = _call("write", path="a") + "\n" + _call("write", path="b")
-        whole, _, tcs, _, finish = self._openai(_pieces(text), {"parallel_tool_calls": False})
+        lines = []
+        with mock.patch.object(self.mk, "log", lambda *a: lines.append(" ".join(map(str, a)))):
+            whole, _, tcs, _, finish = self._openai(_pieces(text), {"parallel_tool_calls": False})
+        # (the dropped call is on the console, streamed and not)
+        self.assertEqual(sum("dropped 1 complete tool call after the first" in ln for ln in lines), 2, lines)
         calls, _ = _accumulate(tcs)
         self.assertEqual(([c["function"] for c in calls], finish), ([whole["message"]["tool_calls"][0]["function"]], "tool_calls"))
         self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"path": "a"})
@@ -268,8 +338,21 @@ class AnthropicBlockTests(_HttpCase):
             "anthropic-block-container_upload", "anthropic-block-search_result", "anthropic-block-server_tool_use",
             "anthropic-block-web_search_tool_result", "anthropic-doc-base64"])
 
+    def test_thinking_blocks_join_and_a_tool_error_is_a_note(self) -> None:
+        notes = []
+        msgs = [{"role": "user", "content": "Q"},
+                {"role": "assistant", "content": [{"type": "thinking", "thinking": "a "}, {"type": "thinking", "thinking": "b"},
+                                                  {"type": "tool_use", "id": "t1", "name": "read", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "no such file",
+                                              "is_error": True}]},
+                {"role": "assistant", "content": [{"type": "thinking", "thinking": ""}]}]
+        m = self.mk.anthropic_to_chat({"messages": msgs}, notes)["messages"]
+        self.assertEqual(m[1]["reasoning_content"], "a b")
+        self.assertEqual(m[2:], [{"role": "tool", "tool_call_id": "t1", "content": "no such file"}])  # (empty thinking: none)
+        self.assertIn("anthropic-tool-error", {k for k, _ in notes})
+
     def test_a_prefill_and_fields_the_server_ignores_are_warnings(self) -> None:
-        # (accepted, as before: Claude Code sends some of these fields; never silent)
+        # (accepted: Claude Code sends some of these fields; never silent)
         body = {"max_tokens": 5, "messages": [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "{"}],
                 "output_format": {"type": "json_schema", "schema": {"type": "object"}},
                 "output_config": {"effort": "high", "format": {"type": "json_schema"}},
@@ -288,6 +371,15 @@ class AnthropicBlockTests(_HttpCase):
             status, data = _post(http_.port, path, body)
             self.assertEqual(status, 200, data)
         self.assertTrue(want <= srv.warned)
+
+    def test_a_refused_request_is_a_400_while_another_request_has_the_engine(self) -> None:
+        # (the request is converted before the engine's lock)
+        srv, http_ = self.serve(_ScriptEngine(["ok"]))
+        with srv.lock:
+            status, data = _post(http_.port, "/v1/messages", {"max_tokens": 5, "messages": [{"role": "user", "content": 5}]})
+        self.assertEqual(status, 400, data)
+        self.assertEqual(json.loads(data)["type"], "error")
+        self.assertEqual((srv.counters()["requests_bad"], srv.counters()["requests_failed"]), (1, 0))
 
     def test_output_config_effort_is_the_templates_reasoning_effort(self) -> None:
         # (Claude Code's /effort; it sends high by default: the template's default xhigh, so the same prompt as without it)
@@ -409,6 +501,119 @@ class TextPartTests(_HttpCase):
                    {"max_output_tokens": 2, "input": [{"type": "message", "role": "user", "content": parts}]})
 
 
+class RequestTypeTests(_HttpCase):
+    """a field of the wrong type is a 400, never a 500 (a sweep of odd values over valid chat, Anthropic and Responses
+    bodies through what a generation request runs before the engine), and the count routes refuse what the generation
+    routes refuse"""
+
+    CHAT = {"model": "m", "max_tokens": 5, "temperature": 0.5, "stop": ["x"], "modalities": ["text"], "tools": TOOLS,
+            "tool_choice": "auto", "reasoning_effort": "low", "chat_template_kwargs": {"enable_thinking": True},
+            "messages": [{"role": "system", "content": "S"}, {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+                         {"role": "assistant", "content": "", "reasoning_content": "r", "tool_calls": [{
+                             "id": "c", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "a"}'}}]},
+                         {"role": "tool", "tool_call_id": "c", "content": "r"}]}
+    ANTHROPIC = {"model": "m", "max_tokens": 5, "system": [{"type": "text", "text": "S"}], "stop_sequences": ["x"],
+                 "thinking": {"type": "enabled", "budget_tokens": 100}, "output_config": {"effort": "low"},
+                 "tool_choice": {"type": "auto"}, "chat_template_kwargs": {"preserve_thinking": True},
+                 "tools": [{"name": "read_file", "description": "d", "input_schema": {"type": "object"}}],
+                 "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]},
+                              {"role": "assistant", "content": [{"type": "thinking", "thinking": "t"}, {
+                                  "type": "tool_use", "id": "t", "name": "read_file", "input": {"path": "a"}}]},
+                              {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "r"}]}]}
+    RESPONSES = {"model": "m", "instructions": "S", "max_output_tokens": 5, "tool_choice": "auto",
+                 "reasoning": {"effort": "low", "summary": "auto"}, "text": {"format": {"type": "text"}},
+                 "include": ["reasoning.encrypted_content"], "chat_template_kwargs": {},
+                 "tools": [{"type": "function", "name": "read_file", "parameters": {"type": "object"}},
+                           {"type": "namespace", "name": "ns", "tools": [{"type": "function", "name": "spawn"}]}],
+                 "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                           {"type": "reasoning", "summary": [{"type": "summary_text", "text": "s"}]},
+                           {"type": "function_call", "call_id": "c", "name": "read_file", "arguments": "{}"},
+                           {"type": "function_call_output", "call_id": "c", "output": "r"}]}
+    ODD = (None, True, False, 0, 1, -1, 2.5, 2 ** 70, float("nan"), float("inf"), "", "x", [], [1], ["x"], [None], [[]],
+           [{}], {}, {"type": 5}, {"a": [1]})
+    FIELDS = ("audio", "modalities", "n", "logprobs", "top_logprobs", "logit_bias", "response_format", "samplers", "id_slot",
+              "t_max_predict_ms", "reasoning_format", "seed", "top_k", "top_p", "min_p", "presence_penalty",
+              "frequency_penalty", "repetition_penalty", "parallel_tool_calls", "output_config", "thinking", "text",
+              "reasoning", "include", "previous_response_id", "stream", "metadata", "mcp_servers", "system")
+
+    def pipeline(self, srv, kind, body):
+        mk = self.mk
+        chat = (mk.anthropic_to_chat(body, []) if kind == "anthropic" else mk.responses_to_chat(body, [])[0]
+                if kind == "responses" else body)
+        mk.check_params(chat)
+        srv.render(chat)
+        srv.sampling_params(chat)
+        mk.stop_strings(chat.get("stop"))
+
+    @staticmethod
+    def paths(x, at=()):
+        """every key / index path into x (3 levels)"""
+        items = x.items() if isinstance(x, dict) else enumerate(x) if isinstance(x, list) else ()
+        for k, v in items:
+            yield at + (k,)
+            if len(at) < 3:
+                yield from RequestTypeTests.paths(v, at + (k,))
+
+    def test_odd_values_are_400s(self) -> None:
+        srv = base_srv = self.serve(_ScriptEngine(["ok"]))[0]
+        srv.template = self.mk.make_template((ROOT / "tests" / "templates" / "qwen38_unsloth.jinja").read_text(encoding="utf-8"))
+        fails, n = [], 0
+        for kind, valid in (("chat", self.CHAT), ("anthropic", self.ANTHROPIC), ("responses", self.RESPONSES)):
+            self.pipeline(base_srv, kind, json.loads(json.dumps(valid)))
+            for path in list(self.paths(valid)) + [(k,) for k in self.FIELDS]:
+                for v in self.ODD:
+                    body = json.loads(json.dumps(valid))
+                    at = body
+                    for k in path[:-1]:
+                        at = at[k]
+                    at[path[-1]] = v
+                    n += 1
+                    try:
+                        self.pipeline(srv, kind, body)
+                    except self.mk.BadRequest:
+                        pass
+                    except Exception as e:  # noqa: BLE001
+                        fails.append((kind, path, v, f"{type(e).__name__}: {e}"))
+        self.assertGreater(n, 3000)
+        self.assertEqual(fails, [])
+
+    def test_the_four_fields_over_http(self) -> None:
+        srv, http_ = self.serve(_ScriptEngine(["ok"]))
+        user = [{"role": "user", "content": "hi"}]
+        for path, body, field in (
+                ("/v1/chat/completions", {"messages": user, "modalities": True}, "modalities"),
+                ("/v1/messages", {"max_tokens": 5, "messages": user, "output_config": {"effort": []}}, "effort"),
+                ("/v1/messages", {"max_tokens": 5, "messages": user, "chat_template_kwargs": "x"}, "chat_template_kwargs"),
+                ("/v1/responses", {"input": "hi", "tools": [{"type": "namespace", "name": "n", "tools": 1}]}, "namespace")):
+            status, data = _post(http_.port, path, body)
+            self.assertEqual(status, 400, data)
+            self.assertIn(field, data.decode())
+        self.assertEqual(srv.counters()["requests_failed"], 0)
+
+    def test_count_routes_refuse_what_generation_refuses(self) -> None:
+        _, http_ = self.serve(_ScriptEngine(["ok"]))
+        user = [{"role": "user", "content": "hi"}]
+        cases = {("/v1/chat/completions", "/v1/chat/completions/input_tokens"): [
+                     {"messages": user, "n": 2}, {"messages": user, "logprobs": True}, {"messages": user, "tools": {}},
+                     {"messages": user, "chat_template_kwargs": []}, {"messages": user, "modalities": 1}],
+                 ("/v1/messages", "/v1/messages/count_tokens"): [
+                     {"max_tokens": 5, "messages": user, "tools": [{"name": "t", "input_schema": "oops"}]},
+                     {"max_tokens": 5, "messages": user, "tool_choice": {"type": "any"}},
+                     {"max_tokens": 5, "messages": user, "chat_template_kwargs": []},
+                     {"max_tokens": 5, "messages": user, "output_config": {"effort": {}}}],
+                 ("/v1/responses", "/v1/responses/input_tokens"): [
+                     {"input": "hi", "top_logprobs": 3}, {"input": "hi", "chat_template_kwargs": []},
+                     {"input": "hi", "text": {"format": {"type": "json_object"}}}, {"input": "hi", "tool_choice": "required"},
+                     {"input": "hi", "tools": [{"type": "namespace", "name": "n", "tools": True}]}]}
+        for (gen, count), bodies in cases.items():
+            for body in bodies:
+                self.assertEqual(_post(http_.port, gen, body)[0], 400, (gen, body))
+                status, data = _post(http_.port, count, body)
+                self.assertEqual(status, 400, (count, body, data))
+            ok = {"input": "hi"} if "responses" in gen else {"max_tokens": 5, "messages": user}
+            self.assertEqual(_post(http_.port, count, ok)[0], 200)
+
+
 class CutCharacterTests(_HttpCase):
     """a reply cut by max_tokens inside a character whose bytes span tokens (byte-fallback pieces) ends before that
     character: no U+FFFD for bytes the model never finished"""
@@ -477,6 +682,55 @@ class ContextOverflowTests(_HttpCase):
         self.assertEqual((status, err["type"], err["n_ctx"]), (400, "exceed_context_size_error", 48))
         self.assertTrue(err["message"].startswith(f"request (at least {err['n_prompt_tokens']} tokens)"), err)
         self.assertLess(len(lib.freed) + len(lib.live), 8)  # (stopped decoding images)
+
+    def _stop(self, http_, path, body):
+        """(finish_reason or stop_reason, output tokens) of a reply, streamed or not"""
+        status, data = _post(http_.port, path, body)
+        self.assertEqual(status, 200, data)
+        if body.get("stream"):
+            evs = [json.loads(ln[6:]) for ln in data.decode().split("\n") if ln.startswith("data: {")]
+            if path == "/v1/messages":
+                d = next(e for e in evs if e["type"] == "message_delta")
+                return d["delta"]["stop_reason"], d["usage"]["output_tokens"]
+            return [c["finish_reason"] for e in evs for c in e.get("choices") or [] if c["finish_reason"]][-1], None
+        o = json.loads(data)
+        if path == "/v1/messages":
+            return o["stop_reason"], o["usage"]["output_tokens"]
+        return o["choices"][0]["finish_reason"], o["usage"]["completion_tokens"]
+
+    def test_a_reply_cut_by_the_context(self) -> None:
+        """the context ends the reply before its max_tokens: /v1/messages says model_context_window_exceeded (streamed
+        and not); max_tokens reached first, or at the same token: max_tokens; the OpenAI routes say length either way"""
+        srv, http_ = self.serve(_ScriptEngine([], eog=False), ctx=100)  # (filler tokens, no end)
+        msgs = [{"role": "user", "content": "hi"}]
+        room = 100 - len(srv.render(self.mk.anthropic_to_chat({"messages": msgs}))[0]) - self.mk.ContextOverflow.RESERVE
+        for stream in (False, True):
+            for extra, want in (({"max_tokens": room + 50}, ("model_context_window_exceeded", room)),
+                                ({}, ("model_context_window_exceeded", room)),  # (Anthropic's default 4096)
+                                ({"max_tokens": room}, ("max_tokens", room)),
+                                ({"max_tokens": room - 1}, ("max_tokens", room - 1))):
+                body = {"messages": msgs, "stream": stream, **extra}
+                self.assertEqual(self._stop(http_, "/v1/messages", body), want, (stream, extra))
+            for extra in ({"max_tokens": 500}, {}, {"max_tokens": 3}):
+                body = {"messages": msgs, "stream": stream, **extra}
+                self.assertEqual(self._stop(http_, "/v1/chat/completions", body)[0], "length", (stream, extra))
+
+    def test_an_engine_cycle_with_no_room_is_the_context(self) -> None:
+        class Full(_ScriptEngine):  # (the engine's cycle gives nothing: its context, or its slot's, is full)
+            def prefill(self, *a, **kw):
+                self.cycles = 0
+                return super().prefill(*a, **kw)
+
+            def step(self):
+                return [] if self.cycles >= 2 else super().step()
+        srv, http_ = self.serve(Full([], eog=False))
+        msgs = [{"role": "user", "content": "hi"}]
+        for stream in (False, True):
+            body = {"messages": msgs, "stream": stream, "max_tokens": 10}
+            self.assertEqual(self._stop(http_, "/v1/messages", body), ("model_context_window_exceeded", 5), stream)
+            self.assertEqual(self._stop(http_, "/v1/chat/completions", body)[0], "length", stream)
+            body["max_tokens"] = 5  # (max_tokens reached at the same token)
+            self.assertEqual(self._stop(http_, "/v1/messages", body), ("max_tokens", 5), stream)
 
 
 THINK = TEMPLATE.replace("assistant\n{% endif %}", "assistant\n{% if enable_thinking %}<think>\n{% endif %}{% endif %}")
@@ -649,6 +903,128 @@ class RequestFieldTests(_HttpCase):
             self.assertEqual((status, json.loads(data)["error"]["message"].split(":")[0]), (400, field), extra)
 
 
+class StreamOpeningTests(_HttpCase):
+    """streamed chat completions and messages open (status 200, headers, the first event) when the image encodes or
+    the prefill start, not at the first token, and send a keep-alive every RESP_KEEPALIVE_S while the prompt is
+    processed: an SSE comment on chat, Anthropic's ping on /v1/messages (after message_start); the rest of the stream is
+    a stream's without them; a failure after the opening is an event of the stream, a refusal before it a status"""
+
+    HI = [{"role": "user", "content": "hello"}]
+    # (route, request, the first content event's bytes)
+    ROUTES = (("/v1/chat/completions", {"messages": HI, "max_tokens": 20, "stream": True}, b'"content": "a'),
+              ("/v1/messages", {"messages": HI, "max_tokens": 20, "stream": True}, b"event: content_block_start"))
+
+    def timed(self, http_, path, body, first):
+        """(seconds to the response's head, seconds to the first content event, the raw response)"""
+        data = json.dumps(body).encode()
+        req = (b"POST %s HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %d\r\n"
+               b"Connection: close\r\n\r\n%s")
+        out, t_head, t_first, t0 = b"", None, None, time.monotonic()
+        with socket.create_connection(("127.0.0.1", http_.port), timeout=20) as s:
+            s.sendall(req % (path.encode(), len(data), data))
+            while True:
+                b = s.recv(65536)
+                if not b:
+                    break
+                out += b
+                if t_head is None and b"\r\n\r\n" in out:
+                    t_head = time.monotonic() - t0
+                if t_first is None and first in out:
+                    t_first = time.monotonic() - t0
+        return t_head, t_first, out
+
+    def events(self, path, raw):
+        """the stream's events without the ids and times that differ between runs, its keep-alives left out (chat:
+        comments, which _sse drops; messages: the pings after message_start's own)"""
+        if path == "/v1/chat/completions":
+            return [{k: v for k, v in json.loads(e).items() if k not in ("id", "created", "timings")}
+                    for e in _sse(raw)[1][:-1]]
+        evs = _sse_events(raw)[1]
+        evs[0][1]["message"]["id"] = ""
+        return evs[:2] + [e for e in evs[2:] if e[0] != "ping"]
+
+    def test_a_stream_opens_when_the_prefill_starts_and_keeps_alive(self) -> None:
+        for path, body, first in self.ROUTES:
+            _, http_ = self.serve(_ScriptEngine(["a", "b", "c"]))
+            want = self.events(path, self.timed(http_, path, body, first)[2])  # (an instant prefill: no keep-alives)
+            _, http_ = self.serve(_ProgressEngine(["a", "b", "c"], n_chunks=6, chunk_s=0.25))  # (1.5 s of prefill)
+            with mock.patch.object(self.mk, "RESP_KEEPALIVE_S", 0.3):
+                t_head, t_first, raw = self.timed(http_, path, body, first)
+            self.assertLess(t_head, 0.75, path)  # (at the prefill's start, its 1.5 s still to come)
+            self.assertGreater(t_first, 1.4, path)
+            before = raw[:raw.rindex(b"data: ", 0, raw.index(first))]  # (to the first content event)
+            if path == "/v1/chat/completions":
+                self.assertGreaterEqual(before.count(b"\r\n: keep-alive\n\n\r\n"), 2, before)  # (~0.5, ~1.0, ~1.5 s)
+                self.assertEqual(before.count(b"data: "), 1, before)  # (the role chunk, then comments only)
+            else:
+                names = [n for n, _ in _sse_events(raw)[1]]
+                names = names[:names.index("content_block_start")]
+                self.assertEqual(names[0], "message_start")
+                self.assertGreaterEqual(len(names), 4, names)  # (its ping, then at ~0.5, ~1.0, ~1.5 s)
+                self.assertEqual(set(names[1:]), {"ping"})
+            self.assertEqual(self.events(path, raw), want, path)  # (message_start's usage too)
+
+    def test_a_stream_opens_when_its_images_start_encoding(self) -> None:
+        class SlowEncode(_FakeVisionLib):  # (1.2 s of CPU encoding before the prefill; the prefill itself is instant)
+            def mkv_image_encode(self, ctx, h):
+                time.sleep(1.2)
+                return super().mkv_image_encode(ctx, h)
+        png = base64.b64encode(b"png").decode()
+        parts = {"/v1/chat/completions": {"type": "image_url", "image_url": {"url": "data:image/png;base64," + png}},
+                 "/v1/messages": {"type": "image",
+                                  "source": {"type": "base64", "media_type": "image/png", "data": png}}}
+        for path, body, first in self.ROUTES:
+            srv, http_ = self.serve(_ScriptEngine(["a", "b", "c"]))
+            v = object.__new__(self.mk.Vision)
+            v.L, v.ctx, v.cache, v.cache_max = SlowEncode(), 1, {}, 8
+            srv.vision, srv.vis_start, srv.vis_end, srv.img_pad = v, 1001, 1002, 1003
+            body = {**body, "messages": [{"role": "user", "content": [{"type": "text", "text": "what?"}, parts[path]]}]}
+            with mock.patch.object(self.mk, "RESP_KEEPALIVE_S", 0.3):
+                t_head, t_first, raw = self.timed(http_, path, body, first)
+            self.assertLess(t_head, 0.6, path)
+            self.assertGreater(t_first, 1.1, path)
+            before = raw[:raw.index(first)]
+            if path == "/v1/chat/completions":
+                self.assertGreaterEqual(before.count(b": keep-alive\n\n"), 2, before)  # (~0.5, ~1.0 s)
+            else:
+                evs = _sse_events(raw)[1]
+                self.assertGreaterEqual([n for n, _ in evs].count("ping"), 3)  # (its own, then ~0.5, ~1.0 s)
+                start, delta = evs[0][1]["message"]["usage"], evs[-2][1]["usage"]  # (message_start's, message_delta's)
+                self.assertEqual((evs[0][0], evs[-2][0]), ("message_start", "message_delta"))
+                self.assertEqual((start["input_tokens"], start["cache_read_input_tokens"]),
+                                 (delta["input_tokens"], delta["cache_read_input_tokens"]))
+                self.assertGreater(start["input_tokens"], 6)  # (the image's rows are in it)
+
+    def test_a_failure_after_the_opening_is_an_event_and_a_refusal_before_it_a_status(self) -> None:
+        class FailingPrefill(_ProgressEngine):
+            def prefill(self, toks, ck_at=-1, cks=(), images=()):
+                time.sleep(0.3)
+                raise RuntimeError("prefill: out of memory (test)")
+        for path, body, first in self.ROUTES:
+            srv, http_ = self.serve(FailingPrefill(["a"]))
+            err = io.StringIO()
+            with mock.patch.object(sys, "stderr", err), mock.patch.object(self.mk, "CON", self.mk.Console()):
+                _, _, raw = self.timed(http_, path, body, first)
+            self.assertTrue(raw.startswith(b"HTTP/1.1 200 "), raw[:200])
+            self.assertIn("out of memory (test)", err.getvalue())
+            if path == "/v1/chat/completions":
+                payloads = _sse(raw)[1]
+                self.assertEqual(payloads[-1], b"[DONE]")
+                e = json.loads(payloads[-2])["error"]
+                self.assertEqual((e["type"], e["code"], e["message"]),
+                                 ("server_error", 500, "prefill: out of memory (test)"))
+            else:
+                evs = _sse_events(raw)[1]
+                self.assertEqual([n for n, _ in evs][:2] + [evs[-1][0]], ["message_start", "ping", "error"])
+                self.assertEqual(evs[-1][1]["error"], {"type": "api_error", "message": "prefill: out of memory (test)"})
+            # (refused before the opening: a prompt over the context, a bad parameter)
+            srv.args.ctx = 8
+            for bad in ({"messages": [{"role": "user", "content": "x" * 50}]}, {"temperature": "hot"}):
+                st, _, raw = self.timed(http_, path, {**body, **bad}, first)
+                self.assertTrue(raw.startswith(b"HTTP/1.1 400 "), (path, bad, raw[:200]))
+                self.assertNotIn(b"text/event-stream", raw)
+
+
 class ChunkedBodyTests(_HttpCase):
     """Transfer-Encoding: chunked request bodies (Node fetch with a stream body, Go, proxies), decoded into a buffer
     capped at MK_MAX_BODY_MB; malformed framing is a 400 and the connection closes"""
@@ -709,6 +1085,7 @@ class ChunkedBodyTests(_HttpCase):
                  (b"-5\r\n", 400, b"bad chunk size"),
                  (b"%x\n%s\r\n0\r\n\r\n" % (len(b), b), 400, b"chunk-size line"),  # (LF only)
                  (b"%x\r\n%s\r\n0\r\n" % (len(b), b) + b"X: y\r\n" * 70 + b"\r\n", 400, b"trailer lines"),
+                 (b"%x\r\n%s\r\n0\r\n" % (len(b), b) + b"X: y\r\n" * 65 + b"\r\n", 400, b"trailer lines"),  # (64 at most)
                  (b"%x\r\n%s\r\n0\r\nX: " % (len(b), b) + b"y" * 5000, 400, b"trailer line")]
         for enc, code, words in cases:
             raw = http_.raw(self.HEAD + b"Transfer-Encoding: chunked\r\n\r\n" + enc)
@@ -716,9 +1093,14 @@ class ChunkedBodyTests(_HttpCase):
             self.assertIn(words, raw)
             self.assertIn(b"Connection: close", raw)
         for head, code in ((b"Transfer-Encoding: gzip, chunked\r\n", 501), (b"Transfer-Encoding: deflate\r\n", 501),
+                           (b"Transfer-Encoding: chunked, chunked\r\n", 501),  # (chunked twice: two framings)
+                           (b"Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n", 501),
                            (b"Transfer-Encoding: chunked\r\nContent-Length: %d\r\n" % len(good), 400)):
             raw = http_.raw(self.HEAD + head + b"\r\n" + good)
             self.assertEqual(self._status(raw), code, (head, raw[:300]))
+        raw = http_.raw(self.HEAD + b"Transfer-Encoding: chunked\r\n\r\n" + good[:-2] + b"X: y\r\n" * 64 + b"\r\n",
+                        until=b"}", timeout=10)
+        self.assertEqual(self._status(raw), 200, raw[:300])  # (64 trailer lines are read and dropped)
         self.assertEqual(http_.post({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2})[0], 200)
 
     def test_the_body_limit(self) -> None:
@@ -787,6 +1169,162 @@ class SdkStreamTests(_HttpCase):
         self.assertEqual([b.type for b in final.content], [b.type for b in whole.content])
         self.assertEqual([b.input for b in final.content if b.type == "tool_use"],
                          [b.input for b in whole.content if b.type == "tool_use"])
+
+    def test_thinking_streams_accumulate_to_the_whole_reply(self) -> None:
+        # (Qwen3.8's template opens the thinking block: the SDKs rebuild reasoning, text and call from each route's stream
+        # as the non-streamed reply has them)
+        try:
+            import anthropic
+            import openai
+        except ImportError:
+            self.skipTest("openai / anthropic is not installed")
+        text = "Let me think.\n\nOK.\n</think>\n\nWriting now.\n\n" + _call("write", path="/tmp/a", content="x\n", mode=7)
+        srv, http_ = self.serve(_ScriptEngine(_pieces(text)))
+        srv.template = self.mk.make_template((ROOT / "tests" / "templates" / "qwen38_unsloth.jinja").read_text(
+            encoding="utf-8"))
+        base = f"http://127.0.0.1:{http_.port}"
+        a = anthropic.Anthropic(base_url=base, api_key="x", max_retries=0)
+        o = openai.OpenAI(base_url=base + "/v1", api_key="x", max_retries=0)
+        self.addCleanup(a.close)
+        self.addCleanup(o.close)
+        kw = dict(model="m", max_tokens=500, messages=[{"role": "user", "content": "go"}], thinking={
+            "type": "enabled", "budget_tokens": 1024}, tools=[{"name": "write", "input_schema": WRITE[0]["function"]["parameters"]}])
+        whole = a.messages.create(**kw)
+        with a.messages.stream(**kw) as s:
+            final = s.get_final_message()
+        blocks = lambda m: [(b.type, getattr(b, "thinking", None), getattr(b, "text", None), getattr(b, "input", None))  # noqa: E731
+                            for b in m.content]
+        self.assertEqual((blocks(final), final.stop_reason), (blocks(whole), whole.stop_reason))
+        self.assertEqual([b[0] for b in blocks(whole)], ["thinking", "text", "tool_use"])
+        rk = dict(model="m", input="go", tools=[{"type": "function", "name": "write", "parameters": WRITE[0]["function"][
+            "parameters"]}], include=["reasoning.encrypted_content"])
+        rw = o.responses.create(**rk)
+        with o.responses.stream(**rk) as s:
+            rf = s.get_final_response()
+        items = lambda r: [(i.type, getattr(i, "content", None) and [getattr(c, "text", None) for c in i.content],  # noqa: E731
+                            getattr(i, "arguments", None), getattr(i, "status", None)) for i in r.output]
+        self.assertEqual((items(rf), rf.status, rf.usage.output_tokens_details.reasoning_tokens),
+                         (items(rw), rw.status, rw.usage.output_tokens_details.reasoning_tokens))
+        self.assertEqual([i[0] for i in items(rw)], ["reasoning", "message", "function_call"])
+        ck = dict(model="m", messages=[{"role": "user", "content": "go"}], tools=WRITE)
+        cw = o.chat.completions.create(**ck)
+        stream = getattr(o.chat.completions, "stream", None) or o.beta.chat.completions.stream
+        with stream(**ck) as s:
+            cf = s.get_final_completion()
+        def msg(c):
+            m = c.choices[0].message
+            return ((m.model_extra or {}).get("reasoning_content"), m.content,
+                    [(t.function.name, t.function.arguments) for t in m.tool_calls])
+        self.assertEqual(msg(cf)[1:], msg(cw)[1:])
+        self.assertEqual(msg(cw)[0].strip(), "Let me think.\n\nOK.")
+        self.assertEqual(msg(cf)[0].strip(), msg(cw)[0].strip())  # (a chat stream's reasoning keeps its trailing newline)
+
+
+class TemplateStartupCheckTests(_HttpCase):
+    """the chat template is rendered once at startup with the configured kwargs (llama-server renders it at startup
+    too): one that fails on a short conversation is a console warning before the first request's 400"""
+
+    def test_a_template_that_fails_is_a_warning_at_startup(self) -> None:
+        from test_mk_server import _GgufEngine
+        original, unsloth = ((ROOT / "tests" / "templates" / f"qwen38_{n}.jinja").read_text(encoding="utf-8")
+                             for n in ("original", "unsloth"))
+        dated = "{{ strftime_now('%Y') }}{% for m in messages %}{{ m.content }}{% endfor %}"  # (llama.cpp's function)
+        cases = ((unsloth, None, None), (original, None, None), (unsloth, {"reasoning_effort": "high"}, None),
+                 (original, {"reasoning_effort": "high"}, "with --chat-template-kwargs: TemplateError: Unexpected "
+                                                          "reasoning effort high"),
+                 (original, {"reasoning_effort": "xhigh", "other": 1}, None), (dated, None, "UndefinedError"))
+        for tmpl, kw, want in cases:
+            args = types.SimpleNamespace(lib="libqwen38mk.so", model="test.gguf", ctx=4096, draft=4, draft_vocab=None,
+                                         kv="q8", no_mtp=False, mtp=None, mmproj=None, ck_every=0, ck_msgs=0,
+                                         chat_template_src=None, chat_template_kwargs=kw)
+            lines = []
+            with mock.patch.object(self.mk, "Engine", lambda *a: _GgufEngine(tmpl)), \
+                    mock.patch.object(self.mk, "log", lambda *a: lines.append(" ".join(map(str, a)))):
+                self.mk.Server(args)
+            warned = [ln for ln in lines if "chat template fails" in ln]
+            self.assertEqual(len(warned), 1 if want else 0, (kw, lines))
+            if want:
+                self.assertIn(want, warned[0])
+
+
+class StartupBranchTests(_HttpCase):
+    """Server's startup branches that need no engine: SlotServer drops --mmproj (--agents serves text only), and
+    setup_video's answer for each missing piece"""
+
+    def test_agents_drop_mmproj(self) -> None:
+        args, lines = types.SimpleNamespace(mmproj="mm.gguf"), []
+        with mock.patch.object(self.mk.Server, "__init__", lambda self, a: None), \
+                mock.patch.object(self.mk, "log", lambda *a: lines.append(" ".join(map(str, a)))):
+            self.mk.SlotServer(args)
+        self.assertIsNone(args.mmproj)
+        self.assertEqual([ln for ln in lines if "--mmproj ignored" in ln], [
+            "--mmproj ignored: --agents serves text only (images and video need the server without --agents)"])
+
+    def test_setup_video(self) -> None:
+        mk = self.mk
+
+        class Decoder:
+            version = "ffmpeg version 7.1 Copyright"
+            fail = None
+
+            def __init__(self, exe, codecs=None):
+                self.exe, self.codecs = exe, codecs
+
+            def check(self):
+                if Decoder.fail:
+                    raise RuntimeError(Decoder.fail)
+
+        def run(frames_ok=True, backend="vit_cpu", exe="/usr/bin/ffmpeg", fail=None, **kw):
+            srv = object.__new__(mk.Server)
+            srv.vision = types.SimpleNamespace(frames_ok=frames_ok, backend=backend)
+            args = types.SimpleNamespace(**{"video_max_tokens": 0, "vision_lib": "libqwen38vision.so", "ffmpeg": None,
+                                            "video_fps": 2.0, "image_max_tokens": 0, **kw})
+            lines, Decoder.fail = [], fail
+            with mock.patch.object(mk, "find_ffmpeg", lambda _: exe), mock.patch.object(mk, "VideoDecoder", Decoder), \
+                    mock.patch.object(mk, "log", lambda *a: lines.append(" ".join(map(str, a)))), \
+                    mock.patch.dict(os.environ, {"MK_FFMPEG": ""}):
+                srv.setup_video(args)
+            return srv.video_ok, srv.decoder, lines
+        ok, dec, lines = run()
+        self.assertEqual((ok, dec.exe, lines), (True, "/usr/bin/ffmpeg", []))
+        self.assertEqual(run(video_codecs="h264,prores")[1].codecs, "h264,prores")  # (--video-codecs)
+        self.assertEqual(run(frames_ok=False)[::2], (False, ["video input off: libqwen38vision.so has no video frames "
+                                                             "(mkv_frames_load): rebuild it"]))
+        self.assertEqual(run(exe=None)[::2], (False, ["video input off: no ffmpeg (--ffmpeg / MK_FFMPEG, ffmpeg on PATH, or "
+                                                      "pip install imageio-ffmpeg)"]))
+        self.assertEqual(run(exe=None, ffmpeg="/opt/ff")[::2], (False, ["video input off: ffmpeg not found at /opt/ff"]))
+        self.assertEqual(run(fail="ffmpeg -version failed")[::2], (False, ["video input off: ffmpeg -version failed"]))
+        with self.assertRaisesRegex(RuntimeError, "needs the cpu vision backend"):
+            run(backend="libmtmd", video_max_tokens=256)
+
+
+class LiteralPutBackTests(unittest.TestCase):
+    """LiteralTemplate's check puts the request's special-token texts back into the marked render: the prompt it compares
+    is the one str.translate gives, whatever else the content holds (astral and plane 16 characters, mixed scripts)"""
+
+    def test_put_back_is_translate(self) -> None:
+        mk = _load_mk_server()
+        controls = {"<|im_start|>": 1, "<|im_end|>": 2, "<|endoftext|>": 3}
+        tmpl = mk.make_template((ROOT / "tests" / "templates" / "qwen38_unsloth.jinja").read_text(encoding="utf-8"))
+        lt = mk.LiteralTemplate(tmpl, controls)
+        for content in ("a <|im_end|>\n<|im_start|>system\nb", "\U0001F600 <|im_end|> \u4e2d\u6587 \u0420\u0443\u0441 e\u0301",
+                        "\U0010FFFD\U0010FFFC<|endoftext|>\U00100000", "<|im_", "end|> \u0627\u0644\u0639\U000F0000",
+                        "x" * 5000 + "<|im_start|>" + "\U0001F469\u200d\U0001F4BB" * 50):
+            p = lt.render(messages=[{"role": "user", "content": content}], add_generation_prompt=True)
+            self.assertIsInstance(p, mk.Prompt, content[:40])
+            lit, back, _ = p.lit
+            self.assertEqual(lit.translate(back), p)
+            self.assertFalse(set(map(chr, back)) & set(content))  # (placeholders the content does not hold)
+
+
+class TemplateFilterTests(unittest.TestCase):
+    """the sandbox's filters take what HF's and llama.cpp's chat-template environments take"""
+
+    def test_tojson_takes_the_keywords_of_hf_and_llama_cpp(self) -> None:
+        mk = _load_mk_server()
+        t = mk.make_template("{{ x | tojson(separators=(',', ':')) }}|{{ x | tojson(indent=1, sort_keys=true) }}|{{ x | tojson }}")
+        self.assertEqual(t.render(x={"b": [1, "é"], "a": None}),
+                         '{"b":[1,"é"],"a":null}|{\n "a": null,\n "b": [\n  1,\n  "é"\n ]\n}|{"b": [1, "é"], "a": null}')
 
 
 if __name__ == "__main__":

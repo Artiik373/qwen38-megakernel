@@ -32,7 +32,7 @@ cudaError_t set_cView(const void * src, size_t count, size_t offset = 0);
 #if MK_L2_TUNE
 cudaError_t set_cL2(const void * src, size_t count, size_t offset = 0);
 #endif
-cudaError_t wv_deal_init(int nsm); // (MK_FFNA builds: the wv phase tops' per-block dealing table, checked; else nothing)
+cudaError_t wv_deal_init(int nsm); // (the wv phase tops' per-block dealing table, checked)
 cudaError_t set_cP(const void * src, size_t count, size_t offset = 0);
 cudaError_t set_g_iq3s_grid(const void * src, size_t count, size_t offset = 0);
 cudaError_t set_g_iq2_grid(const void * src, size_t count, size_t offset = 0);
@@ -54,13 +54,10 @@ cudaError_t wv_dev_launch(int type, int N, int K, int rb, const uint8_t * sw, co
 
 template <int ET> void pk_embed(int T);
 template <int ET> void pk_embed_img(int T);
-void pk_norm_quant(dim3 grid, const float * src, const float * w);
 void pk_norm_quant1(dim3 grid, const float * src, const float * w);
-void pk_ab(const float * Wab, const int8_t * abq, const __half * abd, const float * fn, int T, cudaStream_t st = 0);
 void pk_ab2(const float * Wab, const int8_t * abq, const __half * abd, const float * fn, int T, cudaStream_t st = 0);
-void pk_dn_prep(int T, int n0, int dl, const float * convw, const float * dt, const float * A);
 template <int NT> void pk_dn_prep_t(int T, int n0, int dl, const float * convw, const float * dt, const float * A);
-void pk_conv_ring(int T, int n0, int dl, bool old = false);
+void pk_conv_ring(int T, int n0, int dl);
 void pk_ck_conv(int n0, int P, int dl, float * dst);
 void pk_ck_hist(dim3 grid, int lo, int n0, int from_ring, float * dst);
 void pk_dn_scan(int T, int t0, const float * st_in, float * st_out);
@@ -74,19 +71,18 @@ template <bool IMG, int ET> void pk_mtp_in(dim3 grid);
 void pk_argmax(dim3 grid, int t0);
 void pk_glu(dim3 grid, const float * g, const float * u, __half * out, int ld);
 
-template <bool Q8> void pk_attn(int T, int n0, int slot);
-template <bool Q8, bool PV16> void pk_attn2(dim3 grid, int T, int n0, int slot, int nfull, int S, float * part, int r0 = 0);
+template <bool Q8> void pk_attn2(dim3 grid, int T, int n0, int slot, int nfull, int S, float * part, int r0 = 0);
 void pk_attn2_comb(dim3 grid, int T, int nfull, int S, const float * part);
-extern int pk_attn_old; // MK_PFX bit 64
-template <bool QROW, bool KLOW, bool EXA = false, int KB = 0, int VB = 0>
-void pk_attn8(dim3 grid, int T, int n0, int slot, int nfull, int S, float * part, int r0 = 0, int segt = 0, int exh = 0,
+// pk_attn9, pk_attn9_exa_attr, pk_attn9_occupancy: the kernel pk_attn9's launcher, its EXA forms' attributes, its occupancy
+template <bool KLOW, bool EXA = false, int KB = 0, int VB = 0>
+void pk_attn9(dim3 grid, int T, int n0, int slot, int nfull, int S, float * part, int r0 = 0, int segt = 0, int exh = 0,
               float * part2 = nullptr, int exa = 0);
-void pk_attn8_combx(dim3 grid, int T, int n0, int nfull, int S, int segt, int exh, int r0, const float * part, const float * part2,
+void pk_attn9_combx(dim3 grid, int T, int n0, int nfull, int S, int segt, int exh, int r0, const float * part, const float * part2,
                     int exa);
 void pk_attn_attr();
-void pk_attn8_exa_attr();
+void pk_attn9_exa_attr();
 void pk_attn2_occupancy(int * nb);
-void pk_attn8_occupancy(int * nb);
+void pk_attn9_occupancy(int * nb);
 
 template <int TYPE, bool GLU, int LAY>
 void pf_mmh(int nb, int nrt, const void * W, const __half * X, int ntok, const void * O, const uint8_t * W2, cudaStream_t st = 0);

@@ -14,24 +14,22 @@ tools/mkv_cli
 tools/vision_ref
 tests/gguf_fuzz
 # microbenchmark binaries (bench/*.cu) and benchmark scratch output
-bench/ffn_bench
-bench/ffn_bench_h*
-bench/gemv_bench
 bench/mmq_bench
 bench/mmq_e*
-bench/resid_bench
 bench/wvgemm_bench
-bench/dattn_bench
 bench/attn_bench
+bench/kvattn_bench
+bench/kvattn_tinv
 bench/wv_ref.cuh.tmp
 bench/*_tmp/
 # benchmark suite downloads (bench/suite/fetch.py)
 bench/suite/data/
 # experimental draft vocabulary (the engine uses draft_vocab_56k.bin)
 draft_vocab_48k.bin
-# python
+# python (.venv: the virtual environment of the README's quick start)
 __pycache__/
 .pytest_cache/
+.venv/
 # Windows build outputs (build.ps1)
 build_win/
 *.dll

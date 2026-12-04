@@ -5,6 +5,7 @@ import http.client
 import io
 import json
 import os
+import re
 import socket
 import sys
 import tempfile
@@ -50,7 +51,7 @@ class MegakernelServerParsingTests(unittest.TestCase):
                 "<parameter=max_lines>\n10\n</parameter>\n</function>\n</tool_call>")
         merged = self._feed_all(parser, [text[i:i + 5] for i in range(0, len(text), 5)])
         self.assertEqual(merged["content"], "Let me look.")
-        calls = self.mk.parse_tool_calls(parser.tool_text, tools)
+        calls = self.mk.parse_tool_calls(parser.tc.text, tools)
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["function"]["name"], "read_file")
         self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"path": "/etc/hostname", "max_lines": 10})
@@ -70,6 +71,16 @@ class MegakernelServerParsingTests(unittest.TestCase):
     def test_images_are_rejected(self) -> None:
         with self.assertRaises(self.mk.BadRequest):
             self.mk.normalize_messages([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}])
+
+    def test_a_soft_switch_is_a_word_of_its_own(self) -> None:
+        cases = {"please /think": True, "/think": True, "/no_think": False, "fix it\n/no_think \n": False,
+                 "a\t/think": True, "hi /no_think <think></think>": False, "look at src/think": None,
+                 "see a/no_think": None, "./think": None, "open http://x/think": None, "src/no_think ": None,
+                 "/think.": None, "x</think>/no_think": None}
+        for text, want in cases.items():
+            self.assertIs(self.mk.soft_switch([{"role": "user", "content": text}]), want, text)
+        self.assertIsNone(self.mk.soft_switch([{"role": "system", "content": "rules in docs/no_think"},
+                                               {"role": "user", "content": "hi"}]))
 
 
 
@@ -106,6 +117,8 @@ class _FakeEngine:
         return True
 
     def prefill(self, toks, ck_at=-1, cks=()):
+        if not toks:  # (MKEngine::prefill's "empty prompt": a prefill feeds the token that produces the next one)
+            raise RuntimeError("prefill: empty prompt")
         n0 = len(self.seq)
         self.seq += toks
         self.cks += [c for c in [*cks, ck_at] if n0 < c < len(self.seq)]
@@ -162,6 +175,29 @@ class MegakernelPromptReuseTests(unittest.TestCase):
         self.assertEqual(srv.load_prompt([self.IM, 6, 6, self.IM, 9]), (7, 0))
         self.assertEqual(srv.eng.calls[-2][0], "reset")
 
+    def test_the_same_prompt_again_feeds_from_a_checkpoint_before_its_end(self) -> None:
+        """a client's retry: the engine holds the whole prompt, yet the reply's first token comes from a prefill of at
+        least one token (the engine refuses an empty one), here from the generation prompt's checkpoint"""
+        for every in (0, 8):
+            srv = self._server(every=every)
+            toks = [self.IM, 5, 5, 5, 5, 5, 5, 5, 5, 5, self.IM, 9, 9]
+            srv.load_prompt(toks)
+            self.assertEqual(srv.load_prompt(list(toks)), (7, 10), every)
+            self.assertEqual(srv.eng.calls[-2:], [("rewind", 10), ("prefill", 10, 3, 10, ())], every)
+
+    def test_an_exact_engine_resumes_at_a_checkpoint_instead_of_appending(self) -> None:
+        """MK_EXACT (--exact-reuse): a follow-up that extends the sequence is not appended to the rows the decode kernels
+        wrote (the reply); it resumes at the last checkpoint before them, or without one prefills from 0"""
+        first = [self.IM, 5, 5, self.IM, 9]
+        for im_start, ck in ((self.IM, 3), (None, 0)):  # (no <|im_start|>: no checkpoint at all)
+            srv = self._server(every=0)
+            srv.eng.exact, srv.im_start = True, im_start
+            srv.load_prompt(first)
+            second = srv.eng.sequence() + [self.IM, 6, self.IM, 9]  # (the reply kept: a plain engine appends here)
+            self.assertEqual(srv.load_prompt(second), (7, ck), im_start)
+            self.assertEqual(srv.eng.calls[-2], ("rewind", ck) if ck else ("reset",), im_start)
+            self.assertEqual(srv.eng.calls[-1][1:3], (ck, len(second) - ck), im_start)
+
 
 class _FakeSamplingEngine:
     """records what Server.sampling passes to the engine"""
@@ -203,11 +239,32 @@ class MegakernelSamplingTests(unittest.TestCase):
     def test_top_k_above_the_maximum_is_clamped_with_a_warning(self) -> None:
         self.assertEqual(self._top_k({"top_k": 64}), (self.mk.TOPK_MAX, {"top_k"}))
 
+    def test_a_seed_absent_or_negative_is_a_random_one_per_request(self) -> None:
+        def seed(body):
+            srv = object.__new__(self.mk.Server)
+            srv.eng, srv.warned = _FakeSamplingEngine(), set()
+            srv.sampling({"temperature": 0.7, **body})
+            return srv.eng.sampling[4]
+        self.assertEqual([seed({"seed": s}) for s in (0, 7, 2 ** 40)], [0, 7, 2 ** 40])
+        for body in ({}, {"seed": None}, {"seed": -1}, {"seed": -5}):
+            seeds = {seed(body) for _ in range(4)}
+            self.assertEqual(len(seeds), 4, body)  # (63 random bits each: a repeat is a fixed seed)
+            self.assertTrue(all(0 <= s < 2 ** 63 for s in seeds), body)
+
+    def test_a_seed_past_64_bits_is_the_value_the_engine_gets_on_the_console_too(self) -> None:
+        # (ctypes passes a c_ulonglong modulo 2**64: the console line names that seed)
+        import ctypes
+        srv = object.__new__(self.mk.Server)
+        for s in (2 ** 70 + 5, 2 ** 64, 2 ** 64 - 1, 12):
+            *_, seed, _, desc = srv.sampling_params({"temperature": 0.7, "seed": s})
+            v = ctypes.c_ulonglong(s).value
+            self.assertEqual((seed, desc.split(" seed ")[1]), (v, str(v)), s)
+
 
 class _FakeVisionEngine(_FakeEngine):
     """_FakeEngine with mk_prefill_img's images argument and a character tokenizer"""
 
-    def tokenize(self, text):
+    def tokenize(self, text, special=True, add_special=False, most=None):
         return [ord(c) for c in text]
 
     def prefill(self, toks, ck_at=-1, cks=(), images=()):
@@ -285,17 +342,25 @@ class MegakernelVisionTests(unittest.TestCase):
         self.assertEqual(images, [(3, im)])
 
     def test_a_different_image_at_the_same_place_is_not_reused(self) -> None:
-        a, b = _FakeImage("a", 2, 2), _FakeImage("b", 2, 2)
-        srv = self._server({b"A": a, b"B": b})
+        """image B in image A's place has A's placeholder ids: the sequence is reused at most up to the image, where a
+        checkpoint after the image (the same prompt again) or the append path (a prompt that extends the cached one)
+        reuses past it for image A itself"""
         m = self.mk.MEDIA_MARKER
-        toks, images = srv.tokenize_prompt(f"x{m}yz", [b"A"])
-        srv.load_prompt(toks, images)
-        self.assertEqual(srv.eng.calls[-2], ("images", ((2, 2, 2),)))
-        toks2, images2 = srv.tokenize_prompt(f"x{m}yz", [b"B"])
-        self.assertEqual(toks2, toks)  # (the placeholders are alike)
-        _, reused = srv.load_prompt(toks2, images2)
-        self.assertEqual(reused, 0)  # (no checkpoint before the image: a full prefill)
-        self.assertEqual(b.encoded, 1)
+        for follow_up, ck_after in ((f"x{m}yz", True), (f"x{m}yzw", False)):
+            for key, past in ((b"A", True), (b"B", False)):
+                a, b = _FakeImage("a", 2, 2), _FakeImage("b", 2, 2)
+                srv = self._server({b"A": a, b"B": b})
+                toks, images = srv.tokenize_prompt(f"x{m}yz", [b"A"])
+                srv.load_prompt(toks, images)
+                self.assertEqual(srv.eng.calls[-2], ("images", ((2, 2, 2),)))
+                pos = images[0][0]
+                if ck_after:
+                    srv.eng.cks.append(pos + a.n + 1)  # (past the image and its end token)
+                toks2, images2 = srv.tokenize_prompt(follow_up, [key])
+                self.assertEqual(toks2[:len(toks)], toks)  # (the placeholders are alike)
+                _, reused = srv.load_prompt(toks2, images2)
+                self.assertEqual(reused > pos, past, (follow_up, key, reused))
+                self.assertEqual(b.encoded, 0 if past else 1, (follow_up, key))
 
     def test_the_same_image_is_reused_and_a_rewind_into_it_feeds_it_again(self) -> None:
         a = _FakeImage("a", 4, 4)
@@ -345,7 +410,7 @@ class _ScriptEngine(_FakeEngine):
         self.pieces, self.eog, self.delay, self.fail_at = [p.encode() for p in pieces], eog, delay, fail_at
         self.i = self.cycles = 0
 
-    def tokenize(self, text):
+    def tokenize(self, text, special=True, add_special=False, most=None):  # (one pass: most has nothing to stop)
         return [ord(c) for c in text]
 
     def set_penalty(self, *a):
@@ -388,7 +453,7 @@ def _chat_server(mk, eng, ctx=4096):
     srv.template = mk.make_template(TEMPLATE)
     srv.args = types.SimpleNamespace(ctx=ctx, ck_every=0, ck_msgs=0, model="test.gguf", lib="libqwen38mk.so", kv="q8",
                                      draft=4, mtp=None, draft_vocab=None, mmproj=None)
-    srv.lock, srv.warned, srv.model_id = threading.Lock(), set(), "test"
+    srv.lock, srv.warned, srv.model_id = mk.FifoLock(), set(), "test"
     return srv
 
 
@@ -451,9 +516,12 @@ def _sse(raw):
 
 
 class _HttpCase(unittest.TestCase):
+    VERBOSE = False  # the server's -v (the host cache's bookkeeping lines, which some classes check)
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.mk = _load_mk_server()
+        cls.mk.VERBOSE = cls.VERBOSE
 
     def serve(self, eng, ctx=4096):
         srv = _chat_server(self.mk, eng, ctx)
@@ -523,6 +591,46 @@ class ToolCallCutTests(_HttpCase):
                 self.assertEqual(calls[0]["function"]["name"], "read_file")
                 with self.assertRaises(ValueError):  # (never valid JSON: a client cannot run it)
                     json.loads(calls[0]["function"]["arguments"])
+
+    def test_complete_calls_with_a_started_call_left_incomplete_are_length(self) -> None:
+        """complete calls and a call that was started (its function name written) and never completed, however the reply
+        ended (the end of generation inside it, a stop string, a new <tool_call> before its closing tags): length, so a
+        client that runs the complete calls sees the reply is cut (Anthropic max_tokens, Responses incomplete); a
+        broken call without complete ones, a <tool_call> that names no function, or a call parallel_tool_calls false
+        drops anyway keep their finish"""
+        stopped = CALL.replace("/etc/hostname", "/etc/STOPHERE")
+        cases = [(CALL + "\n" + CALL[:40], {}, "length", 1),  # (the end of generation inside its first parameter)
+                 (CALL[:CALL.index("</function>")] + CALL, {}, "length", 1),  # (a new call before the closing tags)
+                 (CALL + "\n" + stopped, {"stop": ["STOPHERE"]}, "length", 1),
+                 (CALL + "\n" + CALL[:40], {"parallel_tool_calls": False}, "tool_calls", 1),
+                 (CALL + "\n<tool_call>\n", {}, "tool_calls", 1),
+                 (CALL + "\n" + CALL, {}, "tool_calls", 2),
+                 ("Let me look.\n\n" + CALL[:40], {}, "stop", 0)]
+        for text, extra, want, n_calls in cases:
+            pieces = [text[i:i + 3] for i in range(0, len(text), 3)]
+            _, http_ = self.serve(_ScriptEngine(pieces))
+            body = {"messages": [{"role": "user", "content": "hostname?"}], "tools": TOOLS, "max_tokens": 500, **extra}
+            status, data = http_.post(body)
+            c = json.loads(data)["choices"][0]
+            self.assertEqual((c["finish_reason"], len(c["message"].get("tool_calls") or [])), (want, n_calls), text)
+            _, events = _sse(http_.raw(_request({**body, "stream": True}), until=b"0\r\n\r\n"))
+            finish = [ch["finish_reason"] for e in events[:-1] for ch in json.loads(e)["choices"] if ch["finish_reason"]]
+            self.assertEqual(finish, [want], text)
+            # Anthropic: the length path's max_tokens
+            anth = {"model": "m", "max_tokens": 500, "messages": body["messages"],
+                    "tools": [{"name": "read_file", "input_schema": TOOLS[0]["function"]["parameters"]}],
+                    **({"stop_sequences": extra["stop"]} if "stop" in extra else {}),
+                    **({"tool_choice": {"type": "auto", "disable_parallel_tool_use": True}} if extra.get("parallel_tool_calls")
+                       is False else {})}
+            reason = {"length": "max_tokens", "tool_calls": "tool_use", "stop": "end_turn"}[want]
+            c = http.client.HTTPConnection("127.0.0.1", http_.port, timeout=20)
+            c.request("POST", "/v1/messages", json.dumps(anth), {"Content-Type": "application/json"})
+            self.assertEqual(json.loads(c.getresponse().read())["stop_reason"], reason, text)
+            c.close()
+            raw = http_.raw(_request({**anth, "stream": True}).replace(b"/v1/chat/completions", b"/v1/messages"),
+                            until=b"0\r\n\r\n")
+            self.assertEqual([d["delta"]["stop_reason"] for n, d in _sse_events(raw)[1] if n == "message_delta"], [reason],
+                             text)
 
 
 # === srv: image ownership, MK_MAX_IMAGES ===
@@ -638,6 +746,47 @@ class StreamErrorTests(_HttpCase):
         srv, http_ = self.serve(_ScriptEngine(["a"] * 40, fail_at=1))
         status, data = http_.post({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 30})
         self.assertEqual((status, json.loads(data)["error"]["type"]), (500, "server_error"))
+
+
+class RenderOnceTests(_HttpCase):
+    """a request's prompt is rendered once, streamed or not, on every generation route, and a template error in a
+    streamed request is still a 400 status before the stream starts"""
+
+    HI = [{"role": "user", "content": "hi"}]
+    ROUTES = (("/v1/chat/completions", {"messages": HI, "max_tokens": 4}),
+              ("/v1/messages", {"messages": HI, "max_tokens": 4}),
+              ("/v1/responses", {"input": "hi", "max_output_tokens": 4}))
+
+    def _post(self, http_, path, body):
+        c = http.client.HTTPConnection("127.0.0.1", http_.port, timeout=10)
+        c.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+        r = c.getresponse()
+        out = r.status, r.getheader("Content-Type"), r.read()
+        c.close()
+        return out
+
+    def test_one_render_per_request(self) -> None:
+        srv, http_ = self.serve(_ScriptEngine(["ok"]))
+        renders, render = [], srv.render
+        srv.render = lambda body: renders.append(1) or render(body)
+        for path, body in self.ROUTES:
+            for stream in (False, True):
+                renders.clear()
+                status, ctype, data = self._post(http_, path, {**body, "stream": stream})
+                self.assertEqual(status, 200, (path, stream, data[:200]))
+                self.assertEqual(len(renders), 1, (path, stream))
+
+    def test_a_template_error_in_a_stream_is_a_400(self) -> None:
+        srv, http_ = self.serve(_ScriptEngine(["ok"]))
+        srv.template = self.mk.make_template(
+            TEMPLATE + "{% if messages[-1].content == 'boom' %}{{ raise_exception('the template refuses boom') }}{% endif %}")
+        boom = {"/v1/chat/completions": {"messages": [{"role": "user", "content": "boom"}]},
+                "/v1/messages": {"messages": [{"role": "user", "content": "boom"}]}, "/v1/responses": {"input": "boom"}}
+        for path, body in self.ROUTES:
+            status, ctype, data = self._post(http_, path, {**body, **boom[path], "stream": True})
+            self.assertEqual((status, ctype), (400, "application/json"), (path, data[:200]))
+            self.assertIn("the template refuses boom", json.loads(data)["error"]["message"], path)
+            self.assertEqual(self._post(http_, path, {**body, "stream": True})[0], 200, path)  # (keeps serving)
 
 
 # === srv: client disconnects ===
@@ -967,6 +1116,96 @@ class StopStringTests(_HttpCase):
             self.assertIn(b"stop must be", data)
 
 
+# === api: control tokens in replies ===
+class ControlTokenTests(_HttpCase):
+    """a control token the model generates that does not end the reply (<|im_start|>, <|vision_pad|>, ...) has no text
+    in the reply (content, reasoning, tool-call arguments; streamed and not), as llama-server's without --special; it
+    still counts as a generated token, stop strings still match its text, the console names it"""
+
+    def test_hidden_text_is_matched_and_never_sent(self) -> None:
+        import random as rnd
+        r = rnd.Random(7)
+        for _ in range(3000):
+            toks = [("".join(r.choice("ab<|>") for _ in range(r.randint(1, 4))), r.random() < 0.3)
+                    for _ in range(r.randint(0, 10))]
+            stops = ["".join(r.choice("ab<|>") for _ in range(r.randint(1, 4))) for _ in range(r.randint(0, 2))]
+            raw, mask = "".join(t for t, _ in toks), [h for t, h in toks for _ in t]
+            plain, hid = self.mk.StopMatcher(stops), self.mk.StopMatcher(stops)
+            want = got = ""
+            for t, h in toks:
+                want += plain.feed(t)
+                got += hid.feed(t, hidden=h)
+                if plain.word is not None:
+                    break
+            want += plain.feed("", final=True)
+            got += hid.feed("", final=True)
+            self.assertTrue(raw.startswith(want))
+            self.assertEqual((got, hid.word), ("".join(c for c, h in zip(want, mask) if not h), plain.word),
+                             (toks, stops))
+
+    def test_the_ids_are_read_at_load(self) -> None:
+        eng = _GgufEngine("")
+        eng.controls = lambda: {"<|im_start|>": 5, "<|vision_pad|>": 9}  # (Engine.controls: the vocabulary's)
+        args = types.SimpleNamespace(lib="libqwen38mk.so", model="test.gguf", ctx=4096, draft=4, draft_vocab=None, kv="q8",
+                                     no_mtp=False, mtp=None, mmproj=None, ck_every=0, ck_msgs=0, chat_template_src=None)
+        with mock.patch.object(self.mk, "Engine", lambda *a: eng):
+            self.assertEqual(self.mk.Server(args).control_ids, {5, 9})
+
+    THINK = TEMPLATE.replace("assistant\n{% endif %}", "assistant\n{% if enable_thinking %}<think>\n{% endif %}{% endif %}")
+
+    def _reply(self, pieces, ctl, stream, **body):
+        eng = _ScriptEngine([])
+        eng.pieces = [p if isinstance(p, bytes) else p.encode() for p in pieces]
+        srv, http_ = self.serve(eng)
+        srv.template = self.mk.make_template(self.THINK)
+        srv.control_ids = frozenset(1000 + i for i in ctl)
+        body = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 50, "stream": stream, **body}
+        lines = []
+        with mock.patch.object(self.mk, "log", lambda *a: lines.append(" ".join(map(str, a)))):
+            if not stream:
+                status, data = http_.post(body)
+                self.assertEqual(status, 200, data[:300])
+                o = json.loads(data)
+                c = o["choices"][0]
+                return c["message"], c["finish_reason"], o["usage"]["completion_tokens"], lines
+            _, events = _sse(http_.raw(_request({**body, "stream_options": {"include_usage": True}}), until=b"0\r\n\r\n"))
+        objs = [json.loads(e) for e in events[:-1]]
+        deltas = [c for o in objs for c in o["choices"]]
+        msg = {k: "".join(d["delta"].get(k) or "" for d in deltas) for k in ("content", "reasoning_content")}
+        args = "".join(tc["function"].get("arguments") or "" for d in deltas for tc in d["delta"].get("tool_calls") or [])
+        if args:
+            msg["tool_calls"] = [{"function": {"arguments": args}}]
+        return (msg, [d["finish_reason"] for d in deltas if d["finish_reason"]][-1], objs[-1]["usage"]["completion_tokens"],
+                lines)
+
+    def test_left_out_of_the_reply(self) -> None:
+        for stream in (False, True):
+            msg, finish, n, lines = self._reply(["Hello", "<|im_start|>", " wor", "<|vision_pad|>", "ld"], (1, 3), stream)
+            self.assertEqual((msg["content"], finish, n), ("Hello world", "stop", 6), stream)  # (both counted, and the end)
+            self.assertEqual([ln.split(" ", 1)[1] for ln in lines if "control token" in ln], [
+                "left 2 control tokens the model generated out of the reply's text: <|im_start|>, <|vision_pad|>"])
+            # (a character whose bytes span tokens, a control token between them: the character is whole)
+            msg, _, _, _ = self._reply([b"ok \xe2\x82", "<|im_start|>", b"\xac"], (1,), stream)
+            self.assertEqual(msg["content"], "ok " + chr(0x20AC), stream)
+            # thinking and a tool call's string argument
+            msg, finish, _, _ = self._reply(["Hm", "<|im_start|>", "m.</think>", "\n\n<tool_call>\n<function=read_file>\n"
+                                              "<parameter=path>\n/etc/", "<|box_start|>", "hostname\n</parameter>\n"
+                                              "</function>\n</tool_call>"], (1, 4), stream, tools=TOOLS,
+                                             chat_template_kwargs={"enable_thinking": True})
+            self.assertEqual((msg["reasoning_content"], finish), ("Hmm.", "tool_calls"), stream)
+            self.assertEqual(json.loads(msg["tool_calls"][0]["function"]["arguments"]), {"path": "/etc/hostname"}, stream)
+
+    def test_stop_strings_still_match_its_text(self) -> None:
+        pieces = ["Hello", " x", "<|im_start|>", "user", " more"]
+        for stream in (False, True):
+            msg, finish, n, _ = self._reply(pieces, (2,), stream, stop=["<|im_start|>"])
+            self.assertEqual((msg["content"], finish, n), ("Hello x", "stop", 3), stream)
+            msg, finish, _, _ = self._reply(pieces, (2,), stream, stop=["x<|im_start|>u"])
+            self.assertEqual((msg["content"], finish), ("Hello", "stop"), stream)  # (the reply's end trimmed, as always)
+            msg, finish, _, _ = self._reply(pieces, (2,), stream, stop=["<|im_start|>assistant"])  # (held, then not)
+            self.assertEqual((msg["content"], finish), ("Hello xuser more", "stop"), stream)
+
+
 # === api: reporting ===
 class ReportingTests(_HttpCase):
     """/health, /props, /v1/models, /slots, /metrics in llama-server's shapes (plus the engine block)"""
@@ -991,9 +1230,9 @@ class ReportingTests(_HttpCase):
         self.assertEqual(p["default_generation_settings"]["params"]["temperature"], self.mk.DEF_TEMP)
         self.assertEqual((p["build_info"], p["engine"]["busy"], p["engine"]["kv"]), ("unknown", False, "q8"))
         srv.video_ok = True  # (set by the video track when its decoder works)
-        srv.eng.build = {"commit": "abc1234", "flags": "-DMK_WV=1", "cuda": "12.8"}
+        srv.eng.build = {"commit": "abc1234", "flags": "-DMK_SPEC_LOG=1", "cuda": "12.8"}
         p = json.loads(self._get(http_, "/props")[1])
-        self.assertEqual((p["modalities"]["video"], p["build_info"]), (True, "abc1234 -DMK_WV=1"))
+        self.assertEqual((p["modalities"]["video"], p["build_info"]), (True, "abc1234 -DMK_SPEC_LOG=1"))
         self.assertEqual(p["engine"]["build"]["cuda"], "12.8")
         m = json.loads(self._get(http_, "/v1/models")[1])
         self.assertEqual((m["data"][0]["id"], m["data"][0]["meta"]["n_ctx"], m["models"][0]["name"]), ("test", 4096, "test"))
@@ -1002,6 +1241,46 @@ class ReportingTests(_HttpCase):
         c = http.client.HTTPConnection("127.0.0.1", http_.port, timeout=10)
         c.request("POST", "/props", b"{}", {"Content-Type": "application/json"})
         self.assertEqual(c.getresponse().status, 501)
+
+    def test_props_shows_the_servers_own_settings_and_file_names(self) -> None:
+        srv, http_ = self.serve(_ScriptEngine(["ok"]))
+        srv.args.model, srv.args.mtp = "/home/someone/models/test.gguf", r"C:\Users\someone\mtp.gguf"
+        env = {"MK_KV": "q8", "MK_MODEL": "/home/someone/models/test.gguf", "MK_MMPROJ": r"C:\Users\someone\mm.gguf",
+               "MK_FFMPEG": "/opt/someone/bin/", "MK_STATE_WARM_MS": "0", "MK_API_KEY": "k3y-k3y",
+               "MK_HF_TOKEN": "hf_t0ken", "MK_OTHER_TOOL_DIR": "/home/someone/x", "MK_HOST": "192.168.1.20",
+               "MK_ALLOW_HOSTS": "desk.lan,nas.lan", "MK_CORS_ORIGINS": "http://desk.lan:3000"}
+        with mock.patch.dict(os.environ, env):
+            data = self._get(http_, "/props")[1]
+        p = json.loads(data)
+        self.assertEqual({k: v for k, v in p["engine"]["env"].items() if k in env},
+                         {"MK_KV": "q8", "MK_MODEL": "test.gguf", "MK_MMPROJ": "mm.gguf", "MK_FFMPEG": "bin",
+                          "MK_STATE_WARM_MS": "0", "MK_API_KEY": "(set)", "MK_HOST": "192.168.1.20",
+                          "MK_ALLOW_HOSTS": "(set)", "MK_CORS_ORIGINS": "(set)"})
+        self.assertEqual((p["model_path"], p["engine"]["mtp_file"]), ("test.gguf", "mtp.gguf"))
+        for secret in (b"someone", b"hf_t0ken", b"k3y-k3y", b"MK_OTHER_TOOL_DIR", b"desk.lan", b"nas.lan"):
+            self.assertNotIn(secret, data)
+
+    def test_the_props_environment_list_has_every_variable_the_sources_read(self) -> None:
+        # (the server's literals, the engine's and vision library's getenv calls, env_num.h reads and tables, the launchers'
+        # variables)
+        names = set()
+        for p in (ROOT / "server").glob("*.py"):
+            names |= set(re.findall(r"[\"'](MK_[A-Z0-9_]*[A-Z0-9])[\"']", p.read_text(encoding="utf-8")))
+        for p in [*ROOT.glob("*.cu"), *ROOT.glob("*.cpp"), *ROOT.glob("*.h"), *ROOT.glob("*.cuh"), *(ROOT / "vision").glob("*.*")]:
+            names |= set(re.findall(r'(?:getenv\s*\(\s*|mkenv::\w+\s*\(\s*|\{\s*)"(MK_[A-Z0-9_]*[A-Z0-9])"',
+                                    p.read_text(encoding="utf-8", errors="replace")))
+        for p in (ROOT / "scripts").glob("serve.*"):
+            names |= set(re.findall(r"\bMK_[A-Z0-9_]*[A-Z0-9]\b", p.read_text(encoding="utf-8", errors="replace")))
+        self.assertGreater(len(names), 100)
+        self.assertEqual(sorted(names - self.mk.ENV_SHOWN), [])
+        self.assertLessEqual(self.mk.ENV_PATHS, self.mk.ENV_SHOWN)
+        # and the converse: every name the list shows is named by a source or a launcher (one no file names is a dead
+        # entry; a former variable the engine warns about is named in its list)
+        named = set()
+        for p in [*ROOT.glob("*.cu"), *ROOT.glob("*.cpp"), *ROOT.glob("*.h"), *ROOT.glob("*.cuh"), *(ROOT / "vision").glob("*.*"),
+                  *(ROOT / "scripts").glob("serve.*"), *[q for q in (ROOT / "server").glob("*.py") if q.name != "mk_srv_info.py"]]:
+            named |= set(re.findall(r"\bMK_[A-Z0-9_]*[A-Z0-9]\b", p.read_text(encoding="utf-8", errors="replace")))
+        self.assertEqual(sorted(self.mk.ENV_SHOWN - named), [])
 
     def test_busy_slot_and_metrics(self) -> None:
         eng = _ScriptEngine(["a"] * 30, delay=0.05)
@@ -1105,7 +1384,18 @@ class RequestParamTests(_HttpCase):
         self.assertEqual(r({"reasoning_effort": "none"}), "-|False")
         self.assertEqual(r({"reasoning_effort": "minimal"}), "low|-")
         self.assertEqual(r({"reasoning_effort": "high"}), "high|-")
-        self.assertEqual(r({"reasoning_effort": "high", "chat_template_kwargs": {"reasoning_effort": "medium"}}), "medium|-")
+        # (the top-level level wins over chat_template_kwargs', as in llama-server v1.0.0; none leaves their thinking)
+        self.assertEqual(r({"reasoning_effort": "high", "chat_template_kwargs": {"reasoning_effort": "medium"}}), "high|-")
+        self.assertEqual(r({"reasoning_effort": "minimal", "chat_template_kwargs": {"reasoning_effort": "medium"}}),
+                         "low|-")
+        self.assertEqual(r({"reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": True}}), "-|True")
+        srv.args.chat_template_kwargs = {"reasoning_effort": "medium"}  # (the server's default: under both)
+        self.assertEqual(r({"reasoning_effort": "low"}), "low|-")
+        self.assertEqual(r({"chat_template_kwargs": {"reasoning_effort": "xhigh"}}), "xhigh|-")
+        # (Anthropic's output_config.effort is the top-level field of its chat request: it wins too)
+        anth = {"messages": [{"role": "user", "content": "hi"}], "thinking": {"type": "enabled"},
+                "output_config": {"effort": "low"}, "chat_template_kwargs": {"reasoning_effort": "medium"}}
+        self.assertEqual(srv.render(self.mk.anthropic_to_chat(anth))[0], "low|True")
 
 
 # === api: Anthropic Messages ===
@@ -1214,6 +1504,18 @@ class AnthropicTests(_HttpCase):
         _, o = self._msg(_ScriptEngine(["Hmm", ".</think>", "\n\nFour"]), {**base, "thinking": {"type": "enabled", "budget_tokens": 1024}},
                          self.THINK)
         self.assertEqual(o["content"], [{"type": "thinking", "thinking": "Hmm.", "signature": ""}, {"type": "text", "text": "Four"}])
+
+    def test_stop_sequence_only_with_its_stop_reason(self) -> None:
+        base = {"model": "claude-x", "max_tokens": 50, "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"name": "read_file", "input_schema": TOOLS[0]["function"]["parameters"]}], "stop_sequences": ["DONE"]}
+        cases = {"tool_use": ToolCallCutTests.PIECES + ["\nDO", "NE later"],
+                 "max_tokens": ToolCallCutTests.PIECES + ["\n", CALL[:CALL.index("/etc")], "DONE"]}
+        for want, pieces in cases.items():
+            _, o = self._msg(_ScriptEngine(pieces), base)
+            self.assertEqual((o["stop_reason"], o["stop_sequence"]), (want, None))
+            _, ev = self._msg(_ScriptEngine(pieces), {**base, "stream": True})
+            d = [d["delta"] for n, d in ev if n == "message_delta"][0]
+            self.assertEqual((d["stop_reason"], d["stop_sequence"]), (want, None))
 
     def test_thinking_budget_is_noted_as_not_enforced(self) -> None:
         def keys(thinking):
@@ -1345,7 +1647,8 @@ TEMPLATES = ROOT / "tests" / "templates"
 
 
 class _GgufEngine(_ScriptEngine):
-    """what Server.__init__ needs of mk.Engine (patched in): the GGUF's chat template, a warm-up, stats"""
+    """what Server.__init__ needs of mk.Engine (patched in): the GGUF's chat template, control tokens (none), a warm-up,
+    stats"""
 
     has_mtp = True
 
@@ -1356,8 +1659,267 @@ class _GgufEngine(_ScriptEngine):
     def chat_template(self):
         return self.gguf_template
 
+    def controls(self):
+        return {}
+
     def stats(self):
         return (0, 0, 0)
+
+
+class ReplyReserveTests(_HttpCase):
+    """the room a reply leaves at the context's end follows the library's build: the engine steps while n + MAXD + 2 <
+    ctx, so a -DMK_MAXD=16 library needs 19 (with less, a reply to the end of the context is a 500 "context full")"""
+
+    def test_the_reserve_of_the_build(self) -> None:
+        rr = self.mk.reply_reserve
+        self.assertEqual([rr(None), rr({"raw": "x"}), rr({"flags": "unknown"}), rr({"flags": "-DMK_SPEC_LOG=1"}),
+                          rr({"flags": "-DMK_MAXD=8"}), rr({"flags": "-DMK_MAXD=16 -DMK_ATT_I8=1"})], [16, 16, 16, 16, 16, 19])
+        # the compiler's spellings of the definition: -D NAME=VALUE, hex and octal values, the last definition counts;
+        # build info that is not JSON (MKFLAGS with a quote) is searched as text; a value that is not an integer is none
+        self.assertEqual([rr({"flags": "-D MK_MAXD=16"}), rr({"flags": "-DMK_MAXD=0x10"}), rr({"flags": "-DMK_MAXD=020"}),
+                          rr({"flags": "-DMK_MAXD=16 -DMK_MAXD=8"}), rr({"flags": "-DMK_MAXD=8 -DMK_MAXD=16"}),
+                          rr({"raw": '{"commit": "x", "flags": "-DMK_MAXD=16 -DMK_TAG="a""}'}),
+                          rr({"flags": "-DMK_MAXD=16x"}), rr({"flags": "-DMK_MAXD=1.5"}), rr({"flags": "-DMK_MAXD_X=16"})],
+                         [19, 19, 19, 16, 19, 19, 16, 16, 16])
+        CO = self.mk.ContextOverflow
+        self.addCleanup(setattr, CO, "RESERVE", CO.RESERVE)
+        args = types.SimpleNamespace(lib="libqwen38mk.so", model="test.gguf", ctx=4096, draft=4, draft_vocab=None, kv="q8",
+                                     no_mtp=False, mtp=None, mmproj=None, ck_every=0, ck_msgs=0, chat_template_src=None)
+        for reserve, want in ((None, 16), (16, 16), (19, 19)):
+            eng = _GgufEngine("")
+            if reserve is not None:
+                eng.reserve = reserve
+            with mock.patch.object(self.mk, "Engine", lambda *a: eng):
+                self.mk.Server(args)
+            self.assertEqual(CO.RESERVE, want)
+        self.assertEqual(CO(4078, 4096).anthropic, "prompt is too long: 4078 tokens > 4076 maximum")
+
+
+class _PassEngine(_ScriptEngine):
+    """_ScriptEngine whose tokenize is mk.Engine.tokenize over a library that gives one id per UTF-8 byte (its first
+    pass the count when the buffer is short, as llama_tokenize), its calls in passes (the byte length of each)"""
+
+    def __init__(self, mk, pieces):
+        super().__init__(pieces)
+        self.mk, self.passes, self.h, self.tok_flags = mk, [], 1, False
+
+        def mk_tokenize(h, b, nb, out, cap):
+            self.passes.append(nb)
+            if cap < nb:
+                return -nb
+            out[:nb] = b
+            return nb
+        self.L = types.SimpleNamespace(mk_tokenize=mk_tokenize)
+
+    def tokenize(self, text, special=True, add_special=False, most=None):
+        return self.mk.Engine.tokenize(self, text, special, add_special, **({} if most is None else {"most": most}))
+
+
+class PromptPastContextTests(_HttpCase):
+    """a generation request whose prompt cannot fit the context is refused before its text is tokenized when its UTF-8
+    bytes say so (more than ctx times the vocabulary's longest token piece), and after the tokenizer's first pass when
+    that already counts more than ctx tokens (no second pass, no token list), as the same 400; the count routes count
+    it whole, and a prompt that fits is tokenized. (The first pass holds 1 Mi ids: the contexts here are
+    larger, so a prompt that fits can take two passes.)"""
+
+    BIG = (1 << 20) + 4096
+
+    def post(self, http_, path, content, **extra):
+        """(status, JSON reply) of a request with one user message"""
+        c = http.client.HTTPConnection("127.0.0.1", http_.port, timeout=60)
+        c.request("POST", path, json.dumps({"messages": [{"role": "user", "content": content}], **extra}),
+                  {"Content-Type": "application/json"})
+        r = c.getresponse()
+        out = r.status, json.loads(r.read())
+        c.close()
+        return out
+
+    def test_the_first_pass_count_ends_a_prompt_past_the_context(self) -> None:
+        eng, big = _PassEngine(self.mk, ["ok"]), self.BIG
+        srv, http_ = self.serve(eng, ctx=big)
+        over = len(srv.render({"messages": [{"role": "user", "content": ""}]})[0])
+        past = "x" * (big + 1 - over)  # (a prompt of ctx + 1 tokens: one id a byte)
+        for stream in (False, True):
+            eng.passes.clear()
+            status, o = self.post(http_, "/v1/chat/completions", past, stream=stream)
+            self.assertEqual((status, o), (400, {"error": {
+                "code": 400, "type": "exceed_context_size_error", "n_prompt_tokens": big + 1, "n_ctx": big,
+                "message": f"request ({big + 1} tokens) exceeds the available context size ({big} tokens), try "
+                           "increasing it"}}))
+            self.assertEqual(eng.passes, [big + 1])  # (the first pass, which counts: not a second for the ids)
+        eng.passes.clear()
+        status, o = self.post(http_, "/v1/messages", past, max_tokens=5)
+        n_a = len(srv.render(self.mk.anthropic_to_chat({"messages": [{"role": "user", "content": past}]}))[0])
+        self.assertEqual((status, o["error"]["message"], eng.passes),
+                         (400, f"prompt is too long: {n_a} tokens > {big - 17} maximum", [n_a]))
+        # the count routes count it whole (two passes); a prompt that fits is prefilled, and one in the reply's room at
+        # the context's end is refused after its two passes
+        eng.passes.clear()
+        status, o = self.post(http_, "/v1/chat/completions/input_tokens", past)
+        self.assertEqual((status, o["input_tokens"], eng.passes), (200, big + 1, [big + 1] * 2))
+        eng.passes.clear()
+        status, o = self.post(http_, "/v1/chat/completions", "x" * (big - 17 - over), max_tokens=2)
+        self.assertEqual((status, eng.passes), (200, [big - 17] * 2), o)
+        self.assertEqual([c[2] for c in eng.calls if c[0] == "prefill"], [big - 17])
+        eng.passes.clear()
+        status, o = self.post(http_, "/v1/chat/completions", "x" * (big - over))
+        self.assertEqual((status, o["error"]["n_prompt_tokens"], eng.passes), (400, big, [big] * 2))
+
+    def test_a_text_of_more_bytes_than_the_context_can_hold_is_not_tokenized(self) -> None:
+        eng = _PassEngine(self.mk, ["ok"])
+        srv, http_ = self.serve(eng, ctx=100)
+        srv.token_bytes = 4  # (the vocabulary's longest token piece: 4 bytes; 400 bytes cannot fit 100 tokens)
+        over = len(srv.render({"messages": [{"role": "user", "content": ""}]})[0])
+        for content in ("x" * (401 - over), "é" * 200):  # (401 bytes of text; 200 characters, over 400 bytes)
+            n_bytes = len(srv.render({"messages": [{"role": "user", "content": content}]})[0].encode())
+            eng.passes.clear()
+            status, o = self.post(http_, "/v1/chat/completions", content)
+            self.assertEqual((status, o["error"]["type"], o["error"]["n_prompt_tokens"], eng.passes),
+                             (400, "exceed_context_size_error", -(-n_bytes // 4), []))
+            self.assertIn("(at least ", o["error"]["message"])
+            status, o = self.post(http_, "/v1/chat/completions/input_tokens", content)  # (counted)
+            self.assertEqual((status, o["input_tokens"]), (200, n_bytes))
+        eng.passes.clear()
+        status, o = self.post(http_, "/v1/chat/completions", "x" * (400 - over))  # (400 bytes: tokenized, then refused)
+        self.assertEqual((status, o["error"]["n_prompt_tokens"], len(eng.passes)), (400, 400, 1))
+
+    def test_a_piece_past_the_context_after_an_image(self) -> None:
+        srv = object.__new__(self.mk.Server)
+        srv.eng, srv.args = _PassEngine(self.mk, []), types.SimpleNamespace(ctx=100)
+        srv.vis_start, srv.vis_end, srv.img_pad = 1001, 1002, 1003
+        srv.vision = mock.Mock()
+        srv.vision.image.side_effect = lambda data: _FakeImage("k", 2, 2)
+        m, n = self.mk.MEDIA_MARKER, self.BIG
+        with self.assertRaises(self.mk.ContextOverflow) as cm:  # (counted to the piece: the text, the image, the piece)
+            srv.tokenize_prompt(f"ab{m}" + "x" * n, [b"png"])
+        want = f"request (at least {2 + 6 + n} tokens) exceeds the available context size (100 tokens), try increasing it"
+        self.assertEqual((cm.exception.n_prompt, str(cm.exception)), (2 + 6 + n, want))
+        srv.vision.release.assert_called_once()
+        self.assertEqual(srv.eng.passes, [2, n])
+        self.assertEqual(len(srv.tokenize_prompt(f"ab{m}" + "x" * n, [b"png"], count=True)[0]), 2 + 6 + n)
+        # the text bound leaves the media markers out (each image is tokens of its own) and decodes no image
+        srv.token_bytes = 1
+        srv.vision.image.reset_mock()
+        self.assertEqual(len(srv.tokenize_prompt("x" * 40 + m + "y" * 30, [b"png"])[0]), 40 + 6 + 30)
+        with self.assertRaises(self.mk.ContextOverflow) as cm:
+            srv.tokenize_prompt("x" * 71 + m + "y" * 30, [b"png"])
+        self.assertEqual(cm.exception.n_prompt, 101)
+        srv.vision.image.assert_called_once()
+
+    def test_the_longest_piece_is_read_at_load(self) -> None:
+        lengths = {0: 3, 1: 128, 2: 300, 3: None, 4: 12}  # (300: longer than the first buffer; None: the library's error)
+
+        def mk_piece(h, tok, buf, cap):
+            n = lengths[tok]
+            return -2 ** 31 if n is None else -n if n > cap else n
+        eng = object.__new__(self.mk.Engine)
+        eng.h, eng.n_vocab, eng._pieces = 1, len(lengths), {}
+        eng.L = types.SimpleNamespace(mk_piece=mk_piece)
+        self.assertEqual((eng.longest_piece(), eng._pieces), (300, {}))  # (no piece kept)
+
+        class Gguf(_GgufEngine):
+            def longest_piece(self):
+                return 256
+        args = types.SimpleNamespace(lib="libqwen38mk.so", model="test.gguf", ctx=100, draft=4, draft_vocab=None, kv="q8",
+                                     no_mtp=False, mtp=None, mmproj=None, ck_every=0, ck_msgs=0, chat_template_src=None)
+        for eng, want in ((Gguf(TEMPLATE), 256), (_GgufEngine(TEMPLATE), 0)):
+            with mock.patch.object(self.mk, "Engine", lambda *a: eng):
+                self.assertEqual(self.mk.Server(args).token_bytes, want)
+
+
+class EngineMarshalTests(unittest.TestCase):
+    """token arrays cross ctypes through array('i'): the C ints ctypes' own constructor makes, read back as the same list;
+    Engine's calls pass and return them so (a fake library in place of libqwen38mk)"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mk = _load_mk_server()
+
+    def test_c_ints_and_ints(self) -> None:
+        import ctypes
+        import gc
+        mk = self.mk
+        for vals in ([], [0], [5, -1, 2 ** 31 - 1, -2 ** 31], list(range(100_000)), [248_319] * 3):
+            a = mk.c_ints(vals)
+            self.assertEqual(bytes(a), bytes((ctypes.c_int * len(vals))(*vals)), vals[:4])
+            self.assertEqual((mk.ints(a, len(vals)), mk.ints(a, len(vals) // 2)), (vals, vals[:len(vals) // 2]))
+            self.assertTrue(all(type(v) is int for v in mk.ints(a, len(vals))))
+        for bad in ([2 ** 31], [-2 ** 31 - 1]):  # (ctypes' constructor would wrap them)
+            with self.assertRaises(OverflowError):
+                mk.c_ints(bad)
+        a = mk.c_ints(list(range(1000)))
+        gc.collect()
+        self.assertEqual(list(a), list(range(1000)))  # (the ctypes array keeps its buffer alive)
+
+    def test_a_piece_the_library_failed_to_give_is_asked_again(self) -> None:
+        calls = []
+
+        def mk_piece(h, tok, buf, cap):
+            calls.append(tok)
+            if len(calls) == 1:
+                return -2 ** 31  # (an error: INT_MIN)
+            buf.value = b"ok"
+            return 2
+        eng = object.__new__(self.mk.Engine)
+        eng.h, eng._pieces, eng.L = 1, {}, types.SimpleNamespace(mk_piece=mk_piece)
+        self.assertEqual([eng.piece(5), eng.piece(5), eng.piece(5)], [b"", b"ok", b"ok"])
+        self.assertEqual(calls, [5, 5])  # (the error was not kept; the piece is)
+
+    def test_a_text_past_2_gib_is_refused_before_the_tokenizer(self) -> None:
+        class HugeBytes(bytes):
+            def __len__(self):
+                return 2 ** 31
+
+        class Huge(str):  # (its UTF-8 is 2 GiB: an int length would wrap)
+            def encode(self, *a):
+                return HugeBytes()
+        eng = object.__new__(self.mk.Engine)
+        eng.h, eng.tok_flags = 1, False
+        eng.L = types.SimpleNamespace(mk_tokenize=mock.Mock(side_effect=AssertionError("the library was called")))
+        with self.assertRaises(self.mk.BadRequest) as cm:
+            eng.tokenize(Huge("x"))
+        self.assertIn("at most 2 GiB", str(cm.exception))
+
+    def test_the_engine_passes_and_reads_token_arrays(self) -> None:
+        seen, held = [], list(range(7, 70_007))
+
+        def mk_sequence(h, out, n):
+            if out is not None:
+                for i in range(min(n, len(held))):
+                    out[i] = held[i]
+            return len(held)
+
+        def mk_prefill_ck(h, arr, n, ck_at):
+            seen.append(("prefill", list(arr[:n]), ck_at))
+            return 42
+
+        def mk_slot_begin2(h, slot, arr, n, *sp):
+            seen.append(("slot_begin", slot, list(arr[:n])))
+            return 3
+
+        def mk_slot_sequence(h, slot, out, n):
+            return mk_sequence(h, out, n)
+
+        def mk_tokenize(h, b, nb, out, cap):
+            ids = list(b)
+            if cap < len(ids):
+                return -len(ids)
+            for i, v in enumerate(ids):
+                out[i] = v
+            return len(ids)
+
+        eng = object.__new__(self.mk.Engine)
+        eng.h, eng.pool, eng.tok_flags = 1, False, False
+        eng.L = types.SimpleNamespace(mk_sequence=mk_sequence, mk_prefill_ck=mk_prefill_ck, mk_slot_begin2=mk_slot_begin2,
+                                      mk_slot_sequence=mk_slot_sequence, mk_tokenize=mk_tokenize)
+        self.assertEqual((eng.sequence(), eng.slot_sequence(2)), (held, held))
+        held[:] = []
+        self.assertEqual(eng.sequence(), [])
+        toks = list(range(248_000, 248_320)) * 100
+        self.assertEqual((eng.prefill(toks, 5), eng.slot_begin(1, toks, 0.0, 1.0, 20, 0.0, 0)), (42, 3))
+        self.assertEqual(seen, [("prefill", toks, 5), ("slot_begin", 1, toks)])
+        text = "tokens " * 5000
+        self.assertEqual(eng.tokenize(text), list(text.encode()))
 
 
 class ChatTemplateOptionTests(_HttpCase):
@@ -1430,9 +1992,11 @@ class ChatTemplateOptionTests(_HttpCase):
                          "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n")
 
     def test_requests_the_original_template_refuses_render_under_unsloths(self) -> None:
-        """a fine-tune shipping Qwen's original template: 400s for a second system message, a turn with no user query,
-        reasoning_effort high; with --chat-template-file of unsloth's template the same requests render. A developer
-        message is a system message under either (llama-server's mapping for templates without <|channel|>)"""
+        """a fine-tune shipping Qwen's original template: 400s for a second system message and a turn with no user query;
+        a request's reasoning_effort high, which that template refuses, is taken as xhigh, its highest (its
+        chat_template_kwargs' high is the template's 400); with --chat-template-file of unsloth's template the same
+        requests render. A developer message is a system message under either (llama-server's mapping for templates
+        without <|channel|>)"""
         user = {"role": "user", "content": "hi"}
         dev = {"messages": [{"role": "developer", "content": "Be brief."}, user]}
         bodies = {
@@ -1442,13 +2006,26 @@ class ChatTemplateOptionTests(_HttpCase):
                                                  {"role": "assistant", "content": "", "tool_calls": [self.CALL]},
                                                  {"role": "tool", "tool_call_id": "c1", "content": "host"}],
                                     "tools": TOOLS},
-            "Unexpected reasoning effort high": {"messages": [user], "reasoning_effort": "high"},
         }
-        _, http_ = self._server(self.ORIGINAL)
+        high = {"messages": [user], "reasoning_effort": "high"}
+        srv, http_ = self._server(self.ORIGINAL)
         for why, body in bodies.items():
             status, o = self._post(http_, "/v1/chat/completions", {**body, "max_tokens": 5})
             self.assertEqual(status, 400, why)
             self.assertIn(why, o["error"]["message"])
+        status, o = self._post(http_, "/apply-template", high)
+        self.assertEqual(status, 200, o)
+        self.assertIn("Reasoning effort is set to xhigh", o["prompt"])
+        self.assertEqual(o, self._post(http_, "/apply-template", {**high, "reasoning_effort": "xhigh"})[1])
+        self.assertEqual(srv.effort_high, "xhigh")
+        self.assertEqual(self._post(http_, "/v1/chat/completions", {**high, "max_tokens": 5})[0], 200)
+        resp = {"model": "m", "input": "hi", "reasoning": {"effort": "high"}, "max_output_tokens": 5}
+        self.assertEqual(self._post(http_, "/v1/responses", resp)[0], 200)
+        status, o = self._post(http_, "/apply-template", {"messages": [user],
+                                                           "chat_template_kwargs": {"reasoning_effort": "high"}})
+        self.assertEqual(status, 400, o)
+        self.assertIn("Unexpected reasoning effort high", o["error"]["message"])
+        bodies["reasoning_effort high"] = high
         status, o = self._post(http_, "/v1/chat/completions", {**dev, "max_tokens": 5})
         self.assertEqual(status, 200, o)
         as_system = {"messages": [{"role": "system", "content": "Be brief."}, user]}
@@ -1462,10 +2039,13 @@ class ChatTemplateOptionTests(_HttpCase):
             self.assertTrue(o["prompt"].endswith("<|im_start|>assistant\n<think>\n"), why)
         p = self._post(http_, "/apply-template", dev)[1]["prompt"]
         self.assertTrue(p.startswith("<|im_start|>system\n") and "Be brief.<|im_end|>" in p, p)  # (developer = system)
-        p = self._post(http_, "/apply-template", bodies["Unexpected reasoning effort high"])[1]["prompt"]
+        p = self._post(http_, "/apply-template", high)[1]["prompt"]
         self.assertIn("Reasoning effort is set to xhigh", p)  # (unsloth's template maps high to xhigh)
+        self.assertEqual(srv.effort_high, "high")  # (so the server hands it high)
         status, o = self._post(http_, "/v1/chat/completions", {**bodies["No user query found"], "max_tokens": 5})
         self.assertEqual(status, 200, o)
+        _, http_ = self._server("{% for m in messages %}{{ m.content }}{% endfor %}[{{ reasoning_effort }}]")
+        self.assertEqual(self._post(http_, "/apply-template", high)[1]["prompt"], "hi[high]")  # (a template with high)
         # (a template with GPT-OSS's channels has a developer role of its own: the message keeps it, as in llama-server)
         _, http_ = self._server("{# <|channel|> #}{% for m in messages %}<|{{ m.role }}|>{{ m.content }}{% endfor %}")
         self.assertEqual(self._post(http_, "/apply-template", dev)[1]["prompt"], "<|developer|>Be brief.<|user|>hi")
@@ -1477,6 +2057,44 @@ class ChatTemplateOptionTests(_HttpCase):
                                                                 "tools": TOOLS, "max_tokens": 5})
         self.assertEqual(status, 400, o)
         self.assertIn("chat template: TypeError", o["error"]["message"])
+
+    def test_enable_thinking_is_true_false_or_null(self) -> None:
+        """chat_template_kwargs' enable_thinking of another type ("false", 0, ...: Qwen3.8's template would think without
+        the effort's instruction) is a 400 naming the field on every route that renders, and in --chat-template-kwargs /
+        MK_CHAT_TEMPLATE_KWARGS a startup error; null reaches the template as it is, as in llama-server v1.0.0"""
+        srv, http_ = self._server(self.UNSLOTH)
+        user = [{"role": "user", "content": "hi"}]
+        for v in ("false", "true", 0, 1, 0.5, [], {}):
+            kw = {"chat_template_kwargs": {"enable_thinking": v}}
+            for path, body in (("/v1/chat/completions", {"messages": user, "max_tokens": 5, **kw}),
+                               ("/apply-template", {"messages": user, **kw}),
+                               ("/v1/chat/completions/input_tokens", {"messages": user, **kw}),
+                               ("/v1/messages", {"model": "m", "max_tokens": 5, "messages": user, **kw}),
+                               ("/v1/messages/count_tokens", {"model": "m", "messages": user, **kw}),
+                               ("/v1/responses", {"model": "m", "input": "hi", **kw})):
+                status, o = self._post(http_, path, body)
+                self.assertEqual(status, 400, (path, v, o))
+                self.assertIn("chat_template_kwargs.enable_thinking must be true, false or null, not a",
+                              o["error"]["message"], (path, v))
+        def prompt(kw):
+            return self._post(http_, "/apply-template", {"messages": user, "chat_template_kwargs": kw})
+        for v, think in ((True, True), (False, False)):
+            status, o = prompt({"enable_thinking": v})
+            self.assertEqual((status, o["prompt"].endswith("<think>\n")), (200, think), v)
+        status, o = prompt({"enable_thinking": None})
+        self.assertEqual((status, o["prompt"].endswith("<think>\n")), (200, True))
+        self.assertNotIn("Reasoning effort is set to", o["prompt"])  # (the template's own reading of null)
+        status, o = self._post(http_, "/v1/chat/completions", {"messages": user, "max_tokens": 5,
+                                                                "chat_template_kwargs": {"enable_thinking": None}})
+        self.assertEqual(status, 200, o)
+        for v in ('"false"', "0", "[]"):
+            code, err, _ = self._main("--chat-template-kwargs", '{"enable_thinking": %s}' % v)
+            self.assertEqual(code, 2, v)
+            self.assertIn("--chat-template-kwargs: enable_thinking must be true, false or null, not a", err)
+            with mock.patch.dict(os.environ, {"MK_CHAT_TEMPLATE_KWARGS": '{"enable_thinking": %s}' % v}):
+                self.assertEqual(self._main()[0], 2, v)
+        for v in ("false", "null"):
+            self.assertEqual(self._main("--chat-template-kwargs", '{"enable_thinking": %s}' % v)[0], None, v)
 
     def test_the_gguf_template_as_a_file_renders_byte_identical_prompts(self) -> None:
         """the GGUF's own template given as a file (written with CRLF line ends, as an extraction on Windows writes it):
@@ -1554,6 +2172,78 @@ class ChatTemplateOptionTests(_HttpCase):
         self.assertIn("chat template: " + str(d / "ok.jinja"), err)
         self.assertEqual(self._main()[0:3:2], (None, []))  # (no option: the GGUF's, nothing read)
 
+    def test_a_jinja2_with_known_sandbox_escapes_is_a_warning_not_a_refusal(self) -> None:
+        import jinja2
+        for v, ok in (("3.1.5", False), ("3.1.2", False), ("3.0.3", False), ("2.11.3", False), ("", False),
+                      ("3.1.6", True), ("3.1.6+dfsg", True), ("3.1.10", True), ("3.2", True), ("4.0.0rc1", True)):
+            with mock.patch.object(jinja2, "__version__", v):
+                self.assertEqual(self.mk.jinja2_too_old() is None, ok, v)
+        with mock.patch.object(jinja2, "__version__", "3.1.5"):
+            self.assertIn("CVE-2024-56326", self.mk.jinja2_too_old())
+            self.assertIn("pip install -U", self.mk.jinja2_too_old())
+            self.assertEqual(self._main("--chat-template", "chatml")[0], None)  # (it starts)
+            self.assertIn("Hi", self.mk.make_template(TEMPLATE).render(messages=[{"role": "user", "content": "Hi"}]))
+
+    def test_a_context_of_0_without_agents_is_refused_before_the_port_opens(self) -> None:
+        clean = {k: v for k, v in os.environ.items() if k not in ("MK_AGENTS", "MK_CK_SLOTS", "MK_PF_CAP", "MK_EXACT")}
+        with mock.patch.dict(os.environ, clean, clear=True):  # (main() sets --agents' variables)
+            for argv in (("-c", "0"), ("-c", "-5"), ("--ctx", "0")):
+                code, err, _ = self._main(*argv)
+                self.assertEqual(code, 2, argv)
+                self.assertIn("--ctx: expected positions > 0", err)
+            self.assertEqual(self._main("-c", "4096")[0], None)
+            self.assertEqual(self._main("--agents", "2", "-c", "0")[0], None)  # (the slots' "most that fit")
+
+    def _started(self, *argv, env=None):
+        """stderr of mk.main() with these options (--plain) through its startup lines, its HTTPServer and Server fakes:
+        serving ends at once (a Ctrl+C)"""
+        class Httpd:
+            def __init__(self, *a):
+                self.RequestHandlerClass = None
+
+            def serve_forever(self):
+                raise KeyboardInterrupt
+
+            def shutdown(self):
+                pass
+
+            def server_close(self):
+                pass
+        keys = ("MK_TIMEOUT_S", "MK_REQUEST_TIMEOUT_S", "MK_CORS_ORIGINS", "MK_API_KEY", "MK_ALLOW_HOSTS", "MK_AGENTS")
+        clean = {k: v for k, v in os.environ.items() if k not in keys}
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {**clean, **(env or {})}, clear=True), \
+                mock.patch.object(sys, "argv", ["mk_server.py", "-m", "test.gguf", "--plain", *argv]), \
+                mock.patch.object(self.mk, "HTTPServer", Httpd), mock.patch.object(self.mk, "Server", mock.Mock()), \
+                mock.patch.object(self.mk, "SlotServer", mock.Mock()), \
+                mock.patch.object(self.mk.GatedHandler, "timeout", self.mk.GatedHandler.timeout), \
+                mock.patch.object(self.mk, "REQUEST_TIMEOUT_S", self.mk.REQUEST_TIMEOUT_S), contextlib.redirect_stderr(err):
+            self.mk.main()  # (main() sets the two limits: put back for the other tests)
+        return err.getvalue()
+
+    def test_stall_limits_off_and_a_null_cors_origin_are_startup_warnings(self) -> None:
+        quiet = self._started()
+        self.assertNotIn("warning:", quiet)
+        out = self._started("--cors-origin", "null", env={"MK_TIMEOUT_S": "0", "MK_REQUEST_TIMEOUT_S": "0"})
+        for line in ("warning: --cors-origin null: sandboxed iframes and data: / file: pages of any site may call the server",
+                     "warning: MK_TIMEOUT_S=0: a connection that sends and takes nothing is never closed",
+                     "warning: MK_REQUEST_TIMEOUT_S=0: a request may take any time to arrive"):
+            self.assertIn(line, out)
+        self.assertNotIn("warning: --cors-origin", self._started("--cors-origin", "http://localhost:3000"))
+
+    def test_a_malformed_gguf_header_is_unreadable_not_a_traceback(self) -> None:
+        import struct
+        d = Path(self._tmpdir())
+        head = b"GGUF" + struct.pack("<IQQ", 3, 0, 1)
+        files = {"key past memory": head + struct.pack("<Q", 2 ** 62),
+                 "arrays nested 5000 deep": head + struct.pack("<Q", 1) + b"a" + struct.pack("<I", 9)
+                 + struct.pack("<IQ", 9, 1) * 5000 + struct.pack("<IQ", 0, 1) + b"\0",
+                 "a string past any offset": head + struct.pack("<Q", 1) + b"a" + struct.pack("<IQ", 8, 2 ** 64 - 1)}
+        for name, data in files.items():
+            p = d / "bad.gguf"
+            p.write_bytes(data)
+            self.assertEqual(self.mk.gguf_text_limits(str(p)), (None, None), name)
+
     def test_agents_keep_one_checkpoint_slot_for_the_engines_own_sequence(self) -> None:
         # (its 1024 positions run the warm-up only; each slot has a pool of its own, MK_SLOT_CK)
         keys = ("MK_CK_SLOTS", "MK_PF_CAP", "MK_EXACT")
@@ -1563,6 +2253,54 @@ class ChatTemplateOptionTests(_HttpCase):
             with mock.patch.dict(os.environ, {**clean, **({"MK_CK_SLOTS": preset} if preset else {})}, clear=True):
                 code, err, _ = self._main(*argv)
                 self.assertEqual((code, os.environ.get("MK_CK_SLOTS")), (None, want), (argv, preset, err))
+                # (MK_AGENTS: the engine's load lines leave out its own warm-up sequence's KV cache)
+                self.assertEqual(os.environ.get("MK_AGENTS"), "2" if argv else None, argv)
+        with mock.patch.dict(os.environ, {**clean, "MK_AGENTS": "4"}, clear=True):  # (a shell's, overruled by the option)
+            self.assertIsNone(self._main("--agents", "0")[0])
+            self.assertNotIn("MK_AGENTS", os.environ)
+
+    def test_v_turns_the_details_on_for_the_server_and_the_engine(self) -> None:
+        clean = {k: v for k, v in os.environ.items() if k not in ("MK_VERBOSE", "MK_AGENTS")}
+        for argv, env, want in (((), {}, (None, False)), (("-v",), {}, ("1", True)), (("--verbose",), {}, ("1", True)),
+                                ((), {"MK_VERBOSE": "1"}, ("1", True)), ((), {"MK_VERBOSE": "0"}, ("0", False))):
+            with mock.patch.dict(os.environ, {**clean, **env}, clear=True), mock.patch.object(self.mk, "VERBOSE", False):
+                code, err, _ = self._main(*argv)
+                self.assertEqual((code, os.environ.get("MK_VERBOSE"), self.mk.VERBOSE), (None, *want), (argv, env, err))
+
+    def test_sampling_options_are_the_defaults_under_each_requests_own(self) -> None:
+        lim = self.mk.mk_limits
+        names = ("DEF_TEMP", "DEF_TOP_P", "DEF_TOP_K", "DEF_MIN_P")
+        preset = tuple(getattr(lim, k) for k in names)
+
+        def sampled(body):
+            srv = object.__new__(self.mk.Server)
+            srv.eng, srv.warned = _FakeSamplingEngine(), set()
+            srv.sampling({"seed": 1, **body})
+            return srv.eng.sampling[:4]
+        with mock.patch.multiple(lim, **dict(zip(names, preset))):  # (main() rebinds them: put back for the other tests)
+            for argv, want in ((("--temp", "-0.1"), "--temp"), (("--temp", "nan"), "--temp"), (("--temp", "inf"), "--temp"),
+                               (("--top-p", "0"), "--top-p"), (("--top-p", "1.5"), "--top-p"), (("--top-p", "nan"), "--top-p"),
+                               (("--top-k", str(self.mk.TOPK_MAX + 1)), "--top-k"), (("--min-p", "-0.1"), "--min-p"),
+                               (("--min-p", "1.5"), "--min-p"), (("--min-p", "nan"), "--min-p")):
+                code, err, _ = self._main(*argv)
+                self.assertEqual(code, 2, argv)
+                self.assertIn(want + ": ", err, argv)
+                self.assertEqual(tuple(getattr(lim, k) for k in names), preset, argv)
+            code, err, _ = self._main()
+            self.assertEqual((code, tuple(getattr(lim, k) for k in names)), (None, preset), err)
+            self.assertNotIn("sampling defaults", err)
+            code, err, _ = self._main("--temp", "0.6", "--top-p", "0.8", "--top-k", "0", "--min-p", "0.05")
+            self.assertIsNone(code, err)
+            self.assertIn("sampling defaults: temp 0.6 top_p 0.8 top_k 0 min_p 0.05", err)
+            self.assertEqual(sampled({}), (0.6, 0.8, self.mk.TOPK_MAX, 0.05))  # (top_k 0: off, the engine's maximum)
+            self.assertEqual(sampled({"temperature": 0.2, "top_k": 5}), (0.2, 0.8, 5, 0.05))
+            r = self.mk.response_object("r", 0, {}, "m", "completed", [])
+            self.assertEqual((r["temperature"], r["top_p"]), (0.6, 0.8))
+            code, err, _ = self._main("--temp", "0")
+            self.assertIsNone(code, err)
+            self.assertEqual(sampled({})[0], 0.0)  # (greedy unless the request sends a temperature)
+            self.assertEqual(sampled({"temperature": 0.7})[0], 0.7)
+        self.assertEqual(tuple(getattr(lim, k) for k in names), preset)
 
 
 # === con: the console (log lines with request numbers, the live status line) ===
@@ -1648,7 +2386,14 @@ class ConsoleTests(unittest.TestCase):
         srv.load_prompt([IM, 5, 5, IM, 9])
         srv.eng.dn_c += 3
         srv.load_prompt([IM, 6, 6, IM, 9])
-        self.assertEqual(srv.cache_note, "CACHE MISS: the prompt matches 1 of the 6 cached tok, no checkpoint before that")
+        # (a template's opening in common: not a miss)
+        self.assertEqual(srv.cache_note, "nothing reused: the prompt matches 1 of the 6 cached tok")
+        srv = self._server(0)
+        srv.load_prompt([IM] + [5] * 300 + [IM, 9])
+        srv.eng.dn_c += 3
+        srv.load_prompt([IM] + [5] * 280 + [6] * 20 + [IM, 9])
+        # (MISS_MIN tokens or more in common, none reused: the miss is named)
+        self.assertEqual(srv.cache_note, "CACHE MISS: the prompt matches 281 of the 304 cached tok, no checkpoint before that")
 
     def test_progress_texts(self) -> None:
         srv = object.__new__(self.mk.Server)
@@ -1669,7 +2414,7 @@ class ConsoleTests(unittest.TestCase):
             done._obj.value, total._obj.value = 5, 9
         eng.L = types.SimpleNamespace(mk_prefill_progress=prog)
         self.assertEqual(eng.prefill_progress(), (5, 9))
-        eng._progress = False  # (a library before mk_prefill_progress)
+        eng._progress = False  # (a library without mk_prefill_progress)
         self.assertIsNone(eng.prefill_progress())
 
     def test_a_reset_connection_is_not_reported_other_errors_are(self) -> None:
@@ -1711,8 +2456,8 @@ class ConsoleHttpTests(_HttpCase):
         n = int(lines[0].split()[0][1:])
         samp = "temp 1 top_p 0.95 top_k 20 min_p 0"
         want = [rf"#{n} chat 'm1': \d+ tok, 1 message \| no thinking, max_tokens 8 \| {samp}",
-                rf"#{n} prompt: 0 cached \+ \d+ prefilled in [\d.]+ s \([\d,]+ tok/s\) \| nothing cached",
-                rf"#{n} reply: 3 tok in [\d.]+ s = [\d.]+ tok/s \| answer 2 \| 2.00 tok/cycle \| finish stop \| request [\d.]+ s",
+                rf"#{n} prompt: 0 cached \+ \d+ prefilled in [\d.]+ s( = [\d,]+ tok/s)? \| nothing cached",
+                rf"#{n} reply: 3 tok in [\d.]+ s = [\d.]+ tok/s \| 2.00 tok/cycle \| answer 2 \| finish stop \| request [\d.]+ s",
                 rf"#{n + 1} chat stream: \d+ tok, 3 messages \| no thinking \| {samp}",
                 rf"#{n + 1} prompt: (\d+) cached \+ \d+ prefilled .* \| the prompt matches \1 of the \d+ cached tok: "
                 r"continued from there",
@@ -1748,7 +2493,7 @@ class ConsoleHttpTests(_HttpCase):
         self.assertEqual(len(replies), 2, out)
         for ln in replies:
             self.assertIn("| 2.00 tok/cycle, 33% of 9 drafts accepted |", ln)
-        self.assertIn("CACHE MISS", out)
+        self.assertIn("nothing reused", out)
         c = http.client.HTTPConnection("127.0.0.1", http_.port, timeout=10)
         c.request("GET", "/metrics")
         vals = dict(ln.split(" ", 1) for ln in c.getresponse().read().decode().splitlines() if ln and not ln.startswith("#"))
@@ -1844,6 +2589,7 @@ class _StoreEngine(_ScriptEngine):
 
 class HostCacheTests(_HttpCase):
     """side requests (--side-max) and parked conversations (--park-mib) over the store's semantics"""
+    VERBOSE = True  # (they check the bookkeeping lines)
 
     LONG = "a long document. " * 40  # (~690 prompt tokens with the test tokenizer: one per character)
 
@@ -1950,7 +2696,8 @@ class HostCacheTests(_HttpCase):
         self.assertEqual(out["a2"]["usage"]["prompt_tokens_details"]["cached_tokens"], len(kept_a) - 1, log)
         self.assertIn("parked the cached conversation (a new conversation)", log)
         self.assertIn("restored the parked conversation of", log)
-        self.assertRegex(log, r"prompt: [\d,]+ cached \+ \d+ prefilled .* \| restored a parked conversation")
+        self.assertRegex(log, r"prompt: [\d,]+ cached \+ \d+ prefilled .* \| parked [\d,]+ tok in [\d.]+ s; restored "
+                              r"[\d,]+ tok in [\d.]+ s; the prompt matches")
         m = self.metrics(http_)
         self.assertEqual([m[f"megakernel:{k}"] for k in ("parks_total", "park_restores_total", "parked_conversations")],
                          ["2", "1", "1"])
@@ -2024,6 +2771,125 @@ class HostCacheTests(_HttpCase):
             th.join(5)
         self.assertEqual(order, list(range(6)))
         self.assertFalse(lock.locked())
+
+    def test_a_waiter_whose_client_left_gives_its_turn_up(self) -> None:
+        """FifoLock.turn(gone): a waiter whose gone() turns True leaves the line at once (False), the others keep their
+        order; one that leaves when its turn has come, or with an error from gone(), stalls no one"""
+        lock, order, gone, got = self.mk.FifoLock(), [], {}, {}
+        self.addCleanup(setattr, self.mk.FifoLock, "POLL_S", self.mk.FifoLock.POLL_S)
+        self.mk.FifoLock.POLL_S = 0.01
+        lock.acquire()
+
+        def worker(i):
+            def left():
+                if gone.get(i) == "raise":
+                    raise OSError("test")
+                return gone.get(i, False)
+            try:
+                with lock.turn(left) as ok:
+                    got[i] = ok
+                    if ok:
+                        order.append(i)
+            except OSError:
+                got[i] = "raised"
+        ths = []
+        for i in range(6):
+            ths.append(threading.Thread(target=worker, args=(i,)))
+            ths[-1].start()
+            time.sleep(0.02)  # (each waits before the next arrives)
+        gone[1], gone[3], gone[4] = True, True, "raise"
+        for i in (1, 3, 4):
+            ths[i].join(5)
+        self.assertEqual((got, order, lock.locked()), ({1: False, 3: False, 4: "raised"}, [], True))
+        lock.release()
+        for th in ths:
+            th.join(5)
+        self.assertEqual((order, got[0], got[2], got[5]), ([0, 2, 5], True, True, True))
+        self.assertEqual(lock._left, set())
+        self.assertTrue(lock.acquire(lambda: True))  # (free: taken at once, gone() not asked)
+        lock.release()
+        self.assertFalse(lock.locked())
+
+
+class _GatedEngine(_ScriptEngine):
+    """_ScriptEngine whose decode cycles wait for `go` (a request that holds the engine as long as a test wants)"""
+
+    def __init__(self, pieces):
+        super().__init__(pieces)
+        self.go, self.stepping = threading.Event(), threading.Event()
+
+    def step(self):
+        self.stepping.set()
+        self.go.wait(10)
+        return super().step()
+
+
+class WaitingRequestTests(_HttpCase):
+    """a request waiting for the engine whose client leaves is dropped while it waits: its body's charge on
+    MK_MAX_INFLIGHT_MB goes, it is counted as cancelled, the requests behind it are served in their order"""
+
+    def test_a_waiting_request_whose_client_left_is_dropped(self) -> None:
+        self.addCleanup(setattr, self.mk.FifoLock, "POLL_S", self.mk.FifoLock.POLL_S)
+        self.mk.FifoLock.POLL_S = 0.02
+        eng = _GatedEngine(["a"] * 10)
+        srv, http_ = self.serve(eng)
+        renders, render = [], srv.render
+        srv.render = lambda body: renders.append(body["messages"][0]["content"][:1]) or render(body)
+        first = {"messages": [{"role": "user", "content": "A"}], "max_tokens": 4}
+        out = {}
+        ta = threading.Thread(target=lambda: out.setdefault("a", http_.post(first)))
+        ta.start()
+        self.assertTrue(eng.stepping.wait(5))  # (A holds the engine)
+        used = http_.httpd.bodies.used
+        big = _request({"messages": [{"role": "user", "content": "B" + "x" * 200_000}], "max_tokens": 4})
+        with socket.create_connection(("127.0.0.1", http_.port), timeout=5) as s:
+            s.sendall(big)
+            t0 = time.time()
+            while http_.httpd.bodies.used < used + 200_000:  # (B's body is in, B waits for the engine)
+                self.assertLess(time.time() - t0, 5)
+                time.sleep(0.005)
+        t0 = time.time()  # (B's client closed its connection)
+        while http_.httpd.bodies.used != used or srv.counters().get("requests_cancelled") != 1:
+            self.assertLess(time.time() - t0, 5, "the waiting request kept its body after its client left")
+            time.sleep(0.005)
+        self.assertTrue(srv.lock.locked())  # (while A still runs)
+        eng.go.set()
+        ta.join(10)
+        self.assertEqual(out["a"][0], 200)
+        self.assertEqual(http_.post({"messages": [{"role": "user", "content": "C"}], "max_tokens": 4})[0], 200)
+        self.assertEqual(renders, ["A", "C"])  # (B never ran)
+
+
+class QuietHostCacheTests(_HttpCase):
+    """without -v the host cache's bookkeeping lines stay off the console: what it did for a request, and what that
+    took, is on the request's prompt line"""
+    LONG = HostCacheTests.LONG
+    serve_store, chat, quiet = HostCacheTests.serve_store, HostCacheTests.chat, HostCacheTests.quiet
+
+    def test_parks_and_restores_show_on_the_prompt_line_only(self) -> None:
+        eng = _StoreEngine(["a", "b"])
+        srv, http_ = self.serve_store(eng, side_max=0, park_mib=4)
+        a1 = [{"role": "user", "content": self.LONG}]
+
+        def run():
+            ra = self.chat(http_, a1)
+            self.chat(http_, [{"role": "user", "content": self.LONG.upper()}])
+            self.chat(http_, a1 + [{"role": "assistant", "content": ra["choices"][0]["message"]["content"]},
+                                   {"role": "user", "content": "more"}])
+        log = self.quiet(run)
+        self.assertEqual([o[0] for o in eng.ops], ["park", "park", "unpark"], log)
+        for line in ("parked the cached conversation", "restored the parked conversation"):
+            self.assertNotIn(line, log)
+        self.assertRegex(log, r"prompt: 0 cached \+ \d+ prefilled .* \| parked [\d,]+ tok in [\d.]+ s; nothing reused")
+        self.assertRegex(log, r"\| parked [\d,]+ tok in [\d.]+ s; restored [\d,]+ tok in [\d.]+ s; the prompt matches")
+
+    def test_an_eviction_shows_on_the_prompt_line_of_the_request_that_needed_the_room(self) -> None:
+        eng = _StoreEngine(["a", "b"])
+        srv, http_ = self.serve_store(eng, side_max=0, park_mib=1)  # (one ~0.7 MB entry fits)
+        log = self.quiet(lambda: [self.chat(http_, [{"role": "user", "content": c + self.LONG}]) for c in "ABC"])
+        self.assertEqual([o[:2] for o in eng.ops], [("park", 1), ("drop", 1), ("park", 2)], log)
+        self.assertNotIn("evicted the parked conversation", log)
+        self.assertRegex(log, r"#\d+ prompt: .* \| evicted [\d,]+ tok; parked [\d,]+ tok in [\d.]+ s; nothing reused")
 
 
 if __name__ == "__main__":

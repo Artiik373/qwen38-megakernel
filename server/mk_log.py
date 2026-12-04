@@ -8,20 +8,28 @@ import time
 
 # control characters in a log line (a request's path or fields reach the console): shown escaped, but for tab and newline
 LOG_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+# what LOG_CONTROL lets through (a traceback's lines) that a client's text in a line must not have: it could start a
+# line of its own (a forged one); Unicode's line and paragraph separators too
+LOG_BREAKS = re.compile("[\t\n\u2028\u2029]")
+LOG_TEXT_MAX = 2000  # characters of a client's text (a 4xx message, a warning) in a log line
 
 
 class Console:
     """stderr: log lines, and on a terminal one status line under them that is rewritten in place while a request runs
     (a carriage return and spaces, no escape sequences: works in any console). A log line erases the status line and it
-    is drawn again below it. Off a terminal (a log file, a pipe) only the log lines are written."""
+    is drawn again below it. Off a terminal (a log file, a pipe) only the log lines are written.
+    With a view (mk_screen.Screen: the full-screen console) the lines and the requests' progress (event) go to it
+    instead, and there is no status line."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.text = ""  # the status line ("": none)
         self.shown = 0  # columns it occupies on the screen
+        self.view = None
 
-    @staticmethod
-    def tty():
+    def tty(self):
+        if self.view is not None:
+            return True
         try:
             return sys.stderr.isatty()
         except (AttributeError, ValueError):  # (no stderr, a closed one)
@@ -39,15 +47,20 @@ class Console:
             s.write("\r" + t + " " * max(self.shown - len(t), 0))
             self.shown = max(self.shown, len(t))
 
-    def line(self, text):
+    def line(self, text, routine=False):
+        """routine: one of a request's three lines (rlog), which a view shows as a row of its table"""
+        text = LOG_CONTROL.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
         with self.lock:
+            if self.view is not None:
+                self.view.line(text, routine)
+                return
             s = sys.stderr
             if s is None:
                 return
             live = self.tty()
             if live:
                 self._erase(s)
-            s.write(LOG_CONTROL.sub(lambda m: f"\\x{ord(m.group()):02x}", text) + "\n")
+            s.write(text + "\n")
             if live:
                 self._draw(s)
             s.flush()
@@ -56,7 +69,7 @@ class Console:
         """sets the status line ("": removes it); nothing off a terminal"""
         with self.lock:
             s = sys.stderr
-            if s is None or text == self.text or not self.tty():
+            if self.view is not None or s is None or text == self.text or not self.tty():
                 return
             self.text = text
             if not text:
@@ -65,12 +78,39 @@ class Console:
                 self._draw(s)
             s.flush()
 
+    def event(self, kind, rid=0, **fields):
+        """a request's progress as numbers, for a view (mk_screen.Board.event has the kinds); nothing without one"""
+        view = self.view
+        if view is not None:
+            view.event(kind, rid, **fields)
+
 
 CON = Console()
+VERBOSE = False  # -v / MK_VERBOSE: vlog's lines too (the cache's bookkeeping, the load's details)
+
+
+def one_line(text, n=LOG_TEXT_MAX):
+    """a client's text (a path, a method, a 4xx message) for a log line: kept on that line (tabs and line breaks shown
+    escaped, as Console.line shows the other control characters) and cut to n characters"""
+    text, cut = str(text), ""
+    if len(text) > n:
+        text, cut = text[:n], f"... ({len(text) - n:,} more characters)"
+    return LOG_BREAKS.sub(lambda m: f"\\x{ord(m.group()):02x}" if m.group() < "\x80" else f"\\u{ord(m.group()):04x}",
+                          text) + cut
 
 
 def log(*a):
     CON.line(" ".join(["[mk-server]", time.strftime("%H:%M:%S"), *map(str, a)]))
+
+
+def rlog(*a):
+    """a request's routine line: what it is, its prompt, its reply, its wait for the engine"""
+    CON.line(" ".join(["[mk-server]", time.strftime("%H:%M:%S"), *map(str, a)]), routine=True)
+
+
+def vlog(*a):
+    if VERBOSE:
+        log(*a)
 
 
 def secs(s):

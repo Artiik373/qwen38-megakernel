@@ -66,15 +66,15 @@ build, so the rates sit below [the current ones](BENCHMARKS.md#headline-numbers)
 | copying text verbatim, short / at 38k | 7 | 257.7 / 235.3 | 95.1% / 97.9% | 7.51 | 29.1 / 31.9 |
 
 A cycle that verifies 8 rows took ~29.1 ms against 22.3 ms for 1 row (short context), so the gain comes from accepted
-drafts. Without drafts on either side the engine still decodes faster than llama.cpp: 48.7 against 43.8 tok/s on short
-prompts and 45.2 against 36.3 at 38k ([BENCHMARKS.md](BENCHMARKS.md#without-drafts)).
+drafts. Without drafts on either side the engine still decodes faster than llama.cpp: 48.7 against 44.6 tok/s on short
+prompts and 45.2 against 37.0 at 38k ([BENCHMARKS.md](BENCHMARKS.md#without-drafts)).
 
 ## Correctness
 
 The output is not byte-identical to llama.cpp's: the arithmetic is ordered and rounded differently, so where two tokens
 are close the other one can win, and a generation then continues differently. Measured against llama.cpp's own
 next-token distributions (same GGUF; reference: llama.cpp b10246 generating token by token with its q8_0 KV cache;
-13 sequences of this repo's code and docs, 13,299 positions scored after a 1024-token prompt each), UD-Q4_K_XL with
+13 sequences of open-jet's code and docs, 13,299 positions scored after a 1024-token prompt each), UD-Q4_K_XL with
 the q8_0 KV cache agrees on 98.737% of the top tokens with a mean KL divergence of 0.00119 nats (without exact reuse,
 the CLI's default; with it 98.662% / 0.00118, 2026-10-14). llama.cpp's own batched run scores 98.489% / 0.00166
 against the same reference: a scale for how far two orderings of the same arithmetic drift apart, since the reference
@@ -94,18 +94,20 @@ The prefill and decode kernels do not compute identical arithmetic. Their matrix
 decode quantizes the activations to int8 (one scale per 16 or 32 values, as llama.cpp's q8_1) and sums integer
 products, scaled in fp32; prefill multiplies fp16 activations with fp16 weights (the quantized integers exactly, but
 each sub-block's scale and min, the block's `d` times an integer scale, rounded to fp16) and adds 128 products in fp16
-before fp32 ([Prefill](#prefill)). The prefill DeltaNet scan (`pk_dn_scan`) feeds the recurrent state to fp16
-tensor-core MMAs and uses `__expf`, decode's `dn_core` keeps it in fp32 and uses `expf`, and the two attention paths
-fold their partial sums in different orders. A position's state and KV rows therefore differ depending on which path
-computed them, by operand precision and not only by summation order, though little at the output: against llama.cpp
-the prefill-only path scores a KL of 0.00124 and the mixed one, what a generation runs, 0.00119
+before fp32 ([Prefill](#prefill)). The prefill DeltaNet scan (`pk_dn_tri` and `pk_dn_scan4`) feeds the recurrent state
+to fp16 tensor-core MMAs and uses `__expf`, decode's `dn_core` keeps it in fp32 and uses `expf`, and the two attention
+paths fold their partial sums in different orders. A position's state and KV rows therefore differ depending on which
+path computed them, by operand precision and not only by summation order, though little at the output: against
+llama.cpp the prefill-only path scores a KL of 0.00124 and the mixed one, what a generation runs, 0.00119
 ([BENCHMARKS.md](BENCHMARKS.md#against-llamacpp)). This is why exact reuse prefills a reply's rows again instead of
 keeping the decoded ones.
 
-Speculative verification is exact: greedy output is the main model's greedy choice at every draft depth, and with
-sampling a draft is accepted with probability p(draft) and a rejected one is resampled from the rest of the
-distribution, so the sampled distribution is the same as without drafts (chi-square and PIT tests, below; one-off
-runs, not part of the gate: [BENCHMARKS.md](BENCHMARKS.md#speculation)).
+Speculative verification is exact: greedy output is the main model's greedy choice at every draft depth. With
+sampling each draft is drawn from the MTP's own sampling distribution q' (the request's sampling settings on the MTP's
+logits) and accepted with probability min(1, p / q'), a rejected position is resampled from the residual max(0, p - q')
+(normalized), and the sampled distribution is the same as without drafts (chi-square and PIT tests, below; one-off
+runs, not part of the gate: [BENCHMARKS.md](BENCHMARKS.md#speculation)). With the policy key `h1=0` the drafts are the
+MTP's top-1 tokens instead, each accepted with probability p(draft) and a rejected one resampled from the rest of p.
 
 The random numbers come from a counter-based generator keyed by the seed and the position: a row's acceptance and
 resampling numbers by its position, a sampled draft's by the position it drafts. Each position is decided once, and a
@@ -141,13 +143,13 @@ frees could hang on a failing driver).
 
 ### The GGUF
 
-The kernels take the weight type as a template argument and dispatch on each matrix's type at run time
-(`gemv_pairs_any`, `resid_any`, `ffn_gu`, prefill `gemm`), so every projection of the trunk and the MTP block can be
-any of:
+The kernels take the weight type as a template argument and pick each matrix's reader from its type at run time (wide
+verify's tiles for most main-pass matrices, the dp4a GEMVs `gemv_pairs_any`, `resid_any` and `ffn_gu` for the rest and
+the MTP block, the prefill `gemm` for all), so every projection of the trunk and the MTP block can be any of:
 
 | type | how the kernels read it |
 |---|---|
-| Q4_K, Q5_K | as stored; in the wide-verify build the main-pass matrices are re-laid-out at load into fragment-ordered tiles (values unchanged) |
+| Q4_K, Q5_K | the main-pass matrices re-laid-out at load into fragment-ordered tiles (values unchanged); the MTP block's as stored (Q5_K re-quantised to Q4_K) |
 | Q6_K, Q8_0 | re-laid-out at load (values unchanged) |
 | IQ4_XS | re-laid-out at load in pairs of 256-weight blocks, 272 B per pair (both block headers, then each block's index bytes in Q4_K order); 4-bit indices mapped to int8 weights with `__byte_perm` |
 | Q3_K, IQ3_S | re-laid-out at load (values + scales streams, 114 / 112 B per 256 weights); the GEMV and the prefill GEMM feed exactly the integers and scales of the Q6_K re-encode they replace (`MK_REENC3=1`): bit-identical results at ~0.54x the bytes |
@@ -155,6 +157,7 @@ any of:
 | NVFP4 (safetensors) | `-m` takes a Hugging Face checkpoint directory (or its `model.safetensors`) of Qwen3_5ForCausalLM in compressed-tensors NVFP4 form: packed e2m1 values, one UE4M3 scale per 16 weights, one fp32 `weight_global_scale` per tensor. `safetensors.h` presents it as a qwen35 GGUF (names, shapes and metadata from `config.json`; norms + 1, `A_log` to `-exp`, the linear-attention V heads reordered by row / column-group maps, never copied). The loader re-lays the weights out into 128 B of values per 256 weights plus 20 B of meta (16 scale bytes, fp32 scale / 2; kernel type `T_NVF4`, signed doubled e2m1 ints, no min term) and checks every row against the reference dequantization. The BF16 embedding and `lm_head` become Q8_0 at load; `ssm_alpha` / `ssm_beta` become F32. Activations and the KV cache stay the engine's own int8 (W4A8; the checkpoint's `input_global_scale`, `k_scale` and `v_scale` are unused). The tokenizer is not in safetensors: put a vocab-only GGUF (no weights) at `<dir>/tokenizer.gguf` (`python llama.cpp/convert_hf_to_gguf.py <dir> --vocab-only --outfile <dir>/tokenizer.gguf`). The checkpoint has no MTP layer: depth 0, or `--mtp file.gguf` takes one from a GGUF of the model. Verified on an RTX 3090 with mnma_qwen3.8_27b_nvfp4 (coherent output, `-d 0` and `-d 7` ids identical); not bit-identical to the fp16 prefill GEMM, as the other offset types |
 | IQ4_NL | re-laid-out at load into 144-byte blocks of 256 weights (the eight fp16 scales, then the index bytes); bit-identical to the Q8_0 re-encode it replaces (`MK_IQ4NL_Q8=1`) at 0.53x the bytes |
 | Q5_1 | re-laid-out at load into 192-byte blocks of 256 weights, the same bytes per weight (the eight fp16 `d` / `m` pairs, then the high bits and the low nibbles in Q5_K's order); every weight `d q + m` exactly, read by the Q5_K code paths with `d` / `-m` as the sub-block scale / minimum. Input projections only (q / k / v, `attn_qkv`, `attn_gate`, FFN gate / up; rows of a multiple of 256 values): `attn_output`, `ssm_out`, `ffn_down` and `eh_proj` in Q5_1 are refused (one kernel instance less per decode width, for ptxas' memory). Seen in community Q5_K_M mixes (one `attn_v`) |
+| Q4_0 | re-encoded to Q8_0 at load (the same values, ~1.9x the bytes in VRAM), then read as Q8_0; in the MTP block re-quantized to Q4_K (below) |
 
 `token_embd` can be Q4_K, Q5_K, Q6_K or Q8_0: it stays in mapped pinned host memory (not in VRAM) as stored, and each lookup
 (the decode embed phase, the MTP block's input, the prefill embed kernels) stages the token's row and dequantizes it the
@@ -164,7 +167,7 @@ around the row reader). Q8_0 `ssm_alpha` /
 BF16, F16, the quantized ones) are dequantized to F32 at load and folded with the norm weight into fp32 rows (the same
 values; `MK_AB_F32=1` forces this path); BF16 is accepted only for these two. The exact re-encodes keep every weight's
 value (both formats store a small integer times the same fp16 `d` and an integer sub-block scale), and the loader
-checks each re-encoded row (to Q6_K or Q8_0) and each native Q3_K / IQ3_S row bit for bit against ggml's
+checks each re-encoded row (to Q6_K or Q8_0; Q4_0 to Q8_0 included) and each native Q3_K / IQ3_S row bit for bit against ggml's
 dequantization of the original. The other re-layouts (Q6_K, Q8_0, IQ4_XS, IQ4_NL, Q5_1, the wide-verify tiles) move
 bytes without a check at load; `MK_WDIGEST=1` hashes the loaded weights, to compare two loaders. A file with any other
 type is refused, naming the first tensor that does not match.
@@ -182,10 +185,13 @@ a file with the right names but a short or reshaped tensor is refused, naming it
 The values compiled into the kernel are checked too: a file whose `qwen35.rope.freq_base`,
 `qwen35.attention.layer_norm_rms_epsilon`, `qwen35.rope.dimension_count` (64), `qwen35.rope.dimension_sections`
 ([11, 11, 10, 0]: the image M-RoPE split) or `qwen35.full_attention_interval` (4) differs is refused, naming the key
-(without the key: a warning).
+(without the key: a warning). So is a vocabulary of another size: `tokenizer.ggml.tokens` must hold the 248,320 tokens
+of `token_embd` (libllama's tokenizer turns the ids the engine emits into text), and a draft vocabulary file
+(`--draft-vocab`) 2 to 248,320 whole 4-byte token ids.
 `tests/gguf_fuzz.cpp` (`make tests/gguf_fuzz`) feeds it malformed and randomly corrupted files (size and offset lies
 included) under AddressSanitizer / UBSan, reads every byte of every tensor of the files that parse and tries the
-shape-checked reads; UD-Q4_K_XL, UD-Q4_K_M and Q4_K_M pass every check. The vision projector (mmproj) is read through
+shape-checked reads and the loader's other checks (`load_checks.h`: the vocabulary's size, the vectors' counts, the
+draft vocabulary file); UD-Q4_K_XL, UD-Q4_K_M and Q4_K_M pass every check. The vision projector (mmproj) is read through
 ggml's GGUF reader, which checks the same sizes; the CPU encoder then checks every tensor's size against the
 projector's hyperparameters, and the hyperparameters and the types of the keys it reads (a crafted file is refused
 with an error rather than ending the process).
@@ -238,7 +244,7 @@ written without a build or a test run: check acceptance against `--no-mtp` befor
 Gate and up projections of different types (25 of the 65 layers of UD-Q4_K_XL) are read each in its own type over the
 shared activations in decode. In prefill one mixed-type fused GEMM computes both (warps 0-3 gate rows, warps 4-7 up
 rows) with the same products, sums and `silu(gate) * up` as two GEMMs plus a GLU kernel, so it is bit-identical to them
-without the fp32 round trip (`MK_PF_GLU_MIX=0`: the two-GEMM path). unsloth's Q4_K_M has no mixed pairs. A plain
+without the fp32 round trip. unsloth's Q4_K_M has no mixed pairs. A plain
 `llama-quantize ... Q4_K_M` stores `ssm_out`, `ssm_alpha`, `ssm_beta` and `nextn.eh_proj` as Q4_K: alpha / beta are
 dequantized and the other two run in their stored Q4_K.
 
@@ -263,8 +269,9 @@ engine calls behind each feature under
 [Engine calls behind the server](SERVER.md#engine-calls-behind-the-server). The engine side, in short:
 
 - **Checkpoints:** DeltaNet state snapshots saved inside the batched prefill into a pool of `MK_CK_SLOTS` [8] slots
-  in pinned host memory; a rewind restores the last one at or before a divergence and prefills from there. Pinned
-  checkpoints (`MKEngine::ck_pin`) are never evicted from the pool and travel with a parked conversation.
+  in pinned host memory (when full: up to 4 dense near the end, the others evenly spaced before them); a rewind
+  restores the last one at or before a divergence and prefills from there. Pinned checkpoints (`MKEngine::ck_pin`) are
+  never evicted from the pool and travel with a parked conversation.
 - **Exact reuse** (`MK_EXACT=1`): prefill rows that do not depend on where a chunk starts on the absolute 32-token
   scan grid (attention over absolute key segments, checkpoints and slot prefill chunks on that grid) and a draft
   vocabulary rebuilt as a fresh prefill builds it, so a restored prefix plus a prefill equals a fresh prefill of the
@@ -281,6 +288,29 @@ engine calls behind each feature under
 - **Keep-warm:** after each request `capi.cpp` runs a one-block, 32-thread polling kernel for `MK_KEEP_WARM_S`
   seconds, each launch ending itself after 50 ms, so the GPU's clocks are still up when the next request comes.
 
+### The C API
+
+`qwen38_mk_c.h` declares every export of `libqwen38mk.so` / `qwen38mk.dll` in C, for C callers and ctypes; the
+release packages ship it. `capi.cpp` includes it, so a definition that differs from its declaration does not compile,
+and `tests/test_engine_capi.py` checks the ctypes declarations of the server, `scripts/capi_checks.py` and
+`bench/slots_bench.py` against it.
+
+- **Version:** `mk_api_version()` returns the header's `QWEN38_MK_API_VERSION` (1). It changes when an export changes
+  its signature or meaning or is removed; a new export leaves it as it is, and a caller looks the new name up (the
+  server with `hasattr`). The server refuses a library of another version before the model loads; a library older than
+  `mk_api_version` is served with what its exports offer.
+- **Counters:** `mk_stats2` gives the engine's decode counters as 64-bit integers (`mk_stats`' `long` is 32 bits on
+  Windows) and the page-locked host memory the process holds through the library: the token table, the checkpoint pool,
+  the host store's chunks as they are allocated, the slots' checkpoints and a few small buffers (every pinned
+  allocation of the engine and the C API goes through `host_pin.h`, which counts it). The server prints it at startup
+  and shows it in `/props` (`engine.pinned_host_mib`).
+- **Build info:** `mk_build_info()`'s JSON has `maxd`, the most tokens of one decode verify pass (8; 16 in the
+  deep-pass build), which the server's reply reserve follows (for a library without it: the `-DMK_MAXD` in its flags).
+- **Open-jet's names** stay as compatibility forms of the newer calls: `mk_new2`, `mk_slots_open`, `mk_slot_begin`,
+  `mk_slots_step_mixed`.
+- **Device:** the engine runs on device 0 of the process (the C API selects no device): choose the GPU with
+  `CUDA_VISIBLE_DEVICES`, e.g. `CUDA_VISIBLE_DEVICES=1` for the second one.
+
 ## KV cache
 
 fp16, or q8_0 (per 32 values, fp16 scale) when fp16 does not fit the context or `--kv q8` asks for it. On top of the
@@ -291,20 +321,24 @@ well, so recent tokens are read at 8 bits. The window moves in steps of the atte
 640`, so every row of a launch and every draft depth sees the same split of tiles between the ring and the main buffer,
 and greedy output stays independent of the draft depth. Each ring holds `(ceil(W / 640) + 1) x 640 + 32` rows per KV
 head; the 32 take the draft rows a launch writes past its partition. Why the presets use W = 2048:
-[CONFIGURATION.md](CONFIGURATION.md#choosing-the-window-and-rotation). The decode attention expands low-bit tiles to
-int8 in shared memory and runs the same pipelined kernel as the q8_0 cache; the prefill attention reads them too. With
+[CONFIGURATION.md](CONFIGURATION.md#choosing-the-window-and-rotation). The decode attention expands low-bit tiles in
+shared memory to bytes in the q8_0 layout (left biased, q + 2^(bits - 1): its fp16 conversion subtracts the bias for
+free) and runs the same pipelined kernel as the q8_0 cache; the prefill attention expands low-bit K tiles to int8. With
 exact reuse, each checkpoint also holds the window rings as of its position. The `MK_KV` syntax and the presets C, D,
 D', E and F: [CONFIGURATION.md](CONFIGURATION.md#kv-cache-presets); their accuracy, VRAM and speed:
 [BENCHMARKS.md](BENCHMARKS.md#kv-cache-presets).
 
-A cache that takes more device memory than was free before it was allocated gets a warning at load, and the load goes
-on: a driver with the CUDA sysmem fallback (Windows, WSL2) puts the rest in system memory, read over PCIe and much
-slower. Without the fallback (Linux) the allocation fails and the load stops with an error that names the cache's
-size, the free memory and what fits. A smaller `-c`, a preset (`MK_KV`) or `--kv q8` fits.
+Before the cache is allocated, the engine checks it against the free device memory: its bytes, the window rings, the
+prefill scratch and `MK_VRAM_MARGIN` must fit, else the load stops with an
+error naming the `-c` that fits. A smaller `-c`, a preset (`MK_KV`) or `--kv q8` fits. With `MK_VRAM_OVERCOMMIT=1`
+the load goes on with a warning: a driver with the CUDA sysmem fallback (Windows, WSL2) puts the
+rest in system memory, read over PCIe and much slower, and without the fallback (Linux) the allocation fails with an
+error that names the cache's size, the free memory and what fits. `--agents`' slots have their own check
+(`MK_SLOT_SPILL`).
 
-Each layer's cache and the RoPE table hold 2 x MAXT rows (16, ~0.6 MB in all) past the
-context: with more than 5 drafts, the last cycles before "context full" write the MTP block's draft rows up to 4
-positions past it.
+Each layer's cache and the RoPE table hold 2 x MAXD rows (`KV_PAD`: 16, ~0.6 MB in all; 32 in the deep-pass build)
+past the context: with more than 5 drafts, the last cycles before "context full" write the MTP block's draft rows up to
+4 positions past it.
 
 In the per-layer scans made for the low-bit formats, K was ~2.3x as sensitive as V, and no setting that saved 0.5 GB
 or more stayed within the KL-divergence noise of the q8_0 cache, so the presets are opt-in.
@@ -312,15 +346,15 @@ or more stayed within the KL-divergence noise of the q8_0 cache, so the presets 
 ## Images (vision)
 
 What the server accepts, how a prompt with images is built (as llama-server builds it), the limits, reuse and encode
-times: [SERVER.md](SERVER.md#images). Inside, the vision tower runs on the CPU (no GPU memory: the 120k-context VRAM
-is unchanged) and the engine takes its output rows in the batched prefill. `make vision` builds
+times: [SERVER.md](SERVER.md#images). Inside, the vision tower runs on the CPU (no GPU memory: the VRAM is the same
+at any context) and the engine takes its output rows in the batched prefill. `make vision` builds
 `libqwen38vision.so` (+ `tools/mkv_cli`, `tools/vision_ref`); `make` builds it when llama.cpp has libmtmd.
 
 - **Engine** (`MKImage`, `MKEngine::prefill(tokens, cks, ck_exact, images)`, `mk_prefill_img`): an image's positions
   take its fp32 rows instead of token embeddings (`pk_embed_img`; the MTP block takes them too, as llama.cpp does) and
   llama.cpp's Qwen-VL M-RoPE positions (IMROPE: t / row / column per frequency, the text after an image continuing at
-  `+ max(nx, ny)`): rows of the RoPE table are rewritten for the image spans (gathered from the plain table), so no
-  attention kernel changes and a text-only prompt runs exactly what it ran before (KLD logs byte-identical).
+  `+ max(nx, ny)`): rows of the RoPE table are rewritten for the image spans (gathered from the plain table), so the
+  attention kernels have no image path and a text-only prompt is unaffected (KLD logs byte-identical).
   Checkpoints, rewinds and exact reuse work across images; a rewind into an image re-feeds it.
 - **Encoder** (`vision/mk_vision.h`, `--vision-backend auto|cpu|mtmd`): `cpu` = `vision/vit_cpu.cpp`, the tower in fp32
   with AVX2 / FMA kernels (packed 6x16 FMA GEMM micro-kernel, attention on the same kernel with an online softmax,
@@ -333,15 +367,29 @@ is unchanged) and the engine takes its output rows in the batched prefill. `make
   `auto` = `cpu` where it runs.
 
 Accuracy against an fp64 forward of llama.cpp's graph of the tower (`vision/vit_ref.py`, 5 images of 196 .. 1024
-tokens): relative L2 error of the rows, lowest row cosine. The reference, like llama.cpp and vit_cpu, runs the patch
-merger's GELU in the tanh form, where the checkpoint's merger uses the exact (erf) form, so this measures the distance
-to llama.cpp's graph; how far that form is from the checkpoint's is not measured here:
+tokens, 2026-10-16, on llama.cpp b10246's pixels): relative L2 error of the rows, lowest row cosine. The reference,
+like llama.cpp and vit_cpu, runs the patch merger's GELU in the tanh form, where the checkpoint's merger uses the exact
+(erf) form, so this measures the distance to llama.cpp's graph (to the checkpoint's: below):
 
 | encoder | rel. error | min row cosine |
 |---|---|---|
 | vit_cpu, BF16 mmproj | 4e-6 .. 4e-5 | 1.000000 |
 | libmtmd, BF16 mmproj (BF16 GEMM inputs, fp16 K / V, table GELU) | 4e-3 .. 2.7e-2 | 0.903 |
 | libmtmd, Q8_0 mmproj | 1.3e-2 .. 8.4e-2 | 0.889 |
+
+The cpu encoder's pixels are libmtmd's (llama.cpp v1.0.0's Qwen-VL preprocessing, as Hugging Face's: `tools/vit_check`
+finds them identical on 52 test images of 1 x 1 .. 60,000 x 20 pixels, odd sizes, sizes that round half to even, near
+the token limits and in every format, and libmtmd's encoder gives the same rows on them as on its own path; past the
+aspect-ratio limit, where libmtmd fails, the cpu encoder cuts the image: [SERVER.md](SERVER.md#images)). On those
+pixels (v1.0.0's libmtmd, the same 5 images): vit_cpu 6.6e-6 .. 2.2e-5, min row cosine 1.000000; libmtmd 7.5e-3 ..
+2.8e-2, 0.965.
+
+Against Hugging Face transformers' own Qwen3.5 tower (`vision/hf_ref.py`: fp32, the mmproj's weights, the same pixels;
+4 images and 2 frame pairs) vit_cpu's rows are 1.0e-4 .. 1.4e-4 off (mean row relative L2), and 5e-6 .. 1.2e-5 with
+the tanh form in its merger too: that GELU is the whole difference. Its mirrored, flipped, transposed or frame-swapped
+inputs are 7.8e-3 .. 1.3 off, and the text model's M-RoPE positions of image and video tokens are its
+`get_rope_index`'s: the model sees an image as decoded, not mirrored or turned (a JPEG's EXIF orientation is not
+applied, as in llama.cpp: [SERVER.md](SERVER.md#images)).
 
 At the output (megakernel, q8 KV, teacher-forced on llama.cpp's distributions given the fp64 rows; `tools/vision_ref`,
 `qwen38_mk --kld --kld-images`): mean KL with the fp64 rows 0.0006 .. 0.0016 (the text-only level, 0.0012), with
@@ -350,14 +398,14 @@ one to use: vit_cpu widens either file to fp32, so a Q8_0 file is no faster, onl
 
 ## Video
 
-How clips are decoded into frames (ffmpeg, as llama.cpp's mtmd-helper does), how the prompt is laid out (as
-llama.cpp b10246 builds it), reuse, limits, cost and live feeds: [SERVER.md](SERVER.md#video). To the engine each
-frame or frame pair is an image (the same M-RoPE positions, so the engine needs nothing new):
+How clips are decoded into frames (ffmpeg's fps filter), how the prompt is laid out (Qwen3-VL's: Hugging Face's
+processor, and llama.cpp's since #31619), reuse, limits, cost and live feeds: [SERVER.md](SERVER.md#video). To the
+engine each frame or frame pair is an image (the same M-RoPE positions, so the engine needs nothing new):
 
 - **Encoder:** a lone frame is a still image (the patch embedding's two temporal kernels summed); a pair puts the first
   frame through the first kernel and the second through the other (`vit_cpu` `encode_pair`, `mkv_frames_load`).
-  Against an fp64 forward (`vision/vit_ref.py`, 3 pairs of 220 .. 920 tokens): vit_cpu 5e-6 .. 1.1e-5, min row cosine
-  1.000000; libmtmd 5.5e-3 .. 2.2e-2, 0.981: the same as for images.
+  Against an fp64 forward (`vision/vit_ref.py`, 3 pairs of 220 .. 880 tokens, on v1.0.0's pixels): vit_cpu 4.8e-6 ..
+  1.2e-5, min row cosine 1.000000 (as for images); libmtmd 7.0e-3 .. 1.2e-2, 0.999.
 
 ## How it gets its speed
 
@@ -365,9 +413,10 @@ frame or frame pair is an image (the same M-RoPE positions, so the engine needs 
   read once per cycle regardless of T. Q6_K, Q8_0, IQ4_XS, IQ4_NL, Q3_K and IQ3_S are re-laid-out at load time (values
   unchanged) so every lane does aligned 16/8-byte loads; IQ4_XS indices become int8 weights through two `__byte_perm`
   table lookups per 4 bytes (llama.cpp's `get_int_from_table_16`).
-- **Wide verify**: the main-pass phases run int8 tensor-core GEMMs over the fragment-ordered weights
-  (every lane load one 16-byte LDG of contiguous bytes; integer to float without I2F through a magic-number add), so
-  the cost of a verify pass grows little from 1 to 8 rows.
+- **Wide verify**: the main-pass phases run int8 tensor-core GEMMs over the re-laid-out weights (Q4_K, Q5_K, Q6_K and
+  IQ4_XS in fragment order, every lane load one 16-byte LDG of contiguous bytes; Q8_0, IQ4_NL, Q3_K and IQ3_S in
+  tile-major blocks; integer to float without I2F through a magic-number add), so the cost of a verify pass grows
+  little from 1 to 8 rows.
 - **dp4a GEMV with shared activations** (the matrices wide verify does not take: the hybrid types, the MTP block):
   activations are int8 (per-16/32 scales, as llama.cpp's q8_1), each warp streams 2-4 weight rows at once and reuses
   every shared-memory activation load across them, so T = 4 costs almost the same memory time as T = 1. Weight loads
@@ -393,14 +442,15 @@ frame or frame pair is an image (the same M-RoPE positions, so the engine needs 
   one barrier per tile (S of tile j, softmax of tile j - 1 and P V of tile j - 2 on specialised warps), the raw q8 K
   and V tiles stream through cp.async rings and both MMA operands are converted from int8 in registers. Same
   arithmetic as the simple loop (bit-identical output), about twice its KV bandwidth at 100K context: decode 18.7%
-  faster at 101.6K depth and 7.3% at 38K. Chunks of a single tile (context <= 640) keep the
-  simple loop, which has no pipeline to fill; low-bit `MK_KV` slots run the pipelined kernel too (`attn_core_q8m`).
-  At T > 5 (up to 48 query rows) one pass over K / V serves all rows (`attn_core_w48`).
+  faster at 101.6K depth and 7.3% at 38K. At T <= 5, chunks of a single tile (context <= 640)
+  keep the simple loop, which has no pipeline to fill; low-bit `MK_KV` slots run the pipelined kernel too
+  (`attn_core_q8m`). At T > 5 (up to 48 query rows) one pipelined pass over K / V serves all rows at every context
+  (`attn_core_w48`).
 - **MTP drafting on device**, with the draft lm_head restricted to a token subset (`draft_vocab_56k.bin`, 56,321 ids:
   the union of the earlier `draft_vocab_32k.bin` (`tools/vocab_freq` over local code + docs, ~99.4% coverage), the 32k
   list of HauhauCS's FastMTP sidecar (`d2t`) and `tools/vocab_freq` 40,960 over llama.cpp docs / sources, Python 3.12's
   standard library, benchmark answers and a held-out prose corpus), plus the tokens of the current sequence that are
-  missing from it, added on the fly (identifiers of pasted code). Verification always uses the full vocabulary, so this
+  missing from it, added on the fly (identifiers of pasted code; up to 4,096 rows of them, after which new ones are not added). Verification always uses the full vocabulary, so this
   affects only the acceptance rate, never the output. Against the 32k list (NIKI Q5_K_M, 12 prompts, 512 tokens, greedy
   ids identical, 2026-10-29): +3.7% tok/s on average (prose +6%, Chinese +14%, code +2-3%, edit tasks within ±0.8%),
   ~68 MiB more VRAM for the draft head's Q4_K copy.
@@ -410,8 +460,9 @@ frame or frame pair is an image (the same M-RoPE positions, so the engine needs 
   when sampling), and `Launch::ng` tells the launch to skip MTP draft steps 2 and up if it accepts all of them (the next
   launch most likely copies again; it still gets the catch-up pass's first draft for the comparison). Edits, renames and
   quoting copy long runs of the prompt: +10-13% there, no measurable change on generation that does not copy.
-- **Sampling** keeps the 32 best logits of each verified row; a draft is accepted with probability p(draft) and a
-  rejected one is resampled from the rest of the distribution, which keeps the sampled distribution exact.
+- **Sampling** keeps the 32 best logits of each verified row; a sampled draft is accepted with probability
+  min(1, p / q') (a fixed draft, the n-gram's, has q' = 1: probability p) and a rejected position resampled from max(0, p - q') ([Correctness](#correctness)), which keeps the
+  sampled distribution exact.
 - **L2 warm-up**: before each barrier, blocks prefetch (evict-last) what their next latency-bound phase reads first
   (DeltaNet state, conv weights, norm weights, RoPE rows, first K/V tile).
 
@@ -426,8 +477,9 @@ emitted token and any accepted drafts not yet folded into the recurrent state. T
 decode kernels wrote, so the result can differ in the last bits from processing the whole conversation as one fresh
 prompt ([Correctness](#correctness)), and at a near-tie in a token; exact reuse instead goes back to a checkpoint inside
 the last prompt and prefills the reply again ([Server](#server)). The host queues each chunk's work before it waits for
-the previous chunk, so the GPU does not idle between chunks (`MK_PF_SYNC=1`: the previous flow); on Windows those waits
-use a high-resolution waitable timer, since a plain sleep ends at the next timer tick (15.6 ms by default).
+the previous chunk, so the GPU does not idle between chunks (`MK_PF_SYNC=1`: wait for each chunk before queuing the
+next); on Windows those waits use a high-resolution waitable timer, since a plain sleep ends at the next timer tick
+(15.6 ms by default).
 
 - **GEMMs on fp16 tensor cores straight from the k-quants** (`prefill_gemm.cuh`): 128 x 128 tiles (narrower token tiles
   for short prompts), software-pipelined through cp.async stages; weights stay in their GGUF blocks and are dequantised
@@ -442,15 +494,18 @@ use a high-resolution waitable timer, since a plain sleep ends at the next timer
   need four cp.async stages); the other kernels keep one block barrier per stage. Same products in the same order:
   bit-identical outputs.
 - **DeltaNet in chunked (WY) form on tensor cores**: per 32-token chunk, `A = tril(beta K K^T)` with the gate decays,
-  `T = (I + A)^-1` (one warp, forward substitution), then `U = T beta V - T beta gamma (K S)`, `O = gamma Q S + P U` and
-  `S <- gamma_last S + K^T (decay U)`. Value columns are independent, so a block owns (head, 64 columns) and each warp
-  keeps its 128 x 8 slice of the state in fp32 MMA accumulators, turning it (and K S, U) into fp16 MMA operands in
-  registers with `movmatrix`; gates are carried as log g, so tiny or zero gates are exact.
+  `T = (I + A)^-1` (forward substitution), then `U = T beta V - T beta gamma (K S)`, `O = gamma Q S + P U` and
+  `S <- gamma_last S + K^T (decay U)`. A pre-pass (`pk_dn_tri`, a block per key head and chunk) forms the matrices
+  that do not depend on the state (`T beta`, `T beta gamma`, `P`) for every chunk at once; the recurrence
+  (`pk_dn_scan4`) then runs over the chunks. Value columns are independent, so a block owns (value head, 32 columns)
+  and each of its 4 warps keeps its 128 x 8 slice of the state in fp32 MMA accumulators, turning it (and K S, U) into
+  fp16 MMA operands in registers with `movmatrix`; gates are carried as log g, so tiny or zero gates are exact.
+  `pk_dn_scan`, both in one kernel with the same arithmetic, scans the rows up to an off-grid checkpoint.
 - **Attention**: causal flash attention over the KV cache on tensor cores (`prefill_attn.cuh`). A block takes 16 query
   positions of one KV head (6 q heads x 16 rows); two warps per q head split S by key positions and P V by head-dim
   halves, so 12 warps keep 64 fp32 accumulators each and K / V of the next phase load during the MMAs. P V accumulates
   in fp16 per 32-position tile, then in fp32. The q-tiles of the last, partial wave are split along the keys and merged.
-  With the q8 cache (default), Q K^T runs on int8 tensor cores straight from the cache (`pk_attn8`): Q is quantized per
+  With the q8 cache (default), Q K^T runs on int8 tensor cores straight from the cache (`pk_attn9`): Q is quantized per
   32 dims like the cache, each 32-dim block's int32 partial is scaled by q scale x k scale, the raw q8 K / V tiles
   stream through a cp.async ring and V is converted for the next tile while the current one computes
   (84 TFLOPS-equivalent against the fp16 form's 59 in the microbenchmark at 100K; attention of a 101.6K-token prompt
@@ -491,7 +546,8 @@ use a high-resolution waitable timer, since a plain sleep ends at the next timer
 - `prefill.cuh` / `prefill_gemm.cuh` / `prefill_attn.cuh` - batched prefill kernels, their quantised fp16 GEMM and
   the prefill attention
 - `loader.cuh` - the host side of the model load (read-ahead, reusable buffers); `gguf.h` - minimal mmap GGUF reader
-- `capi.cpp` - C API (engine + libllama tokenizer + keep-warm) for `libqwen38mk.so`
+- `capi.cpp` - C API (engine + libllama tokenizer + keep-warm) for `libqwen38mk.so`; `qwen38_mk_c.h` - its public
+  header ([The C API](#the-c-api)); `host_pin.h` - every pinned host allocation, counted
 - `server/mk_server.py` - the HTTP server's entry point: options and startup ([SERVER.md](SERVER.md));
   `scripts/serve.sh` / `scripts/serve.bat` - the launchers
 - `server/mk_core.py` - `Server` (setup and state) and `SlotServer`; `mk_srv_cache.py`, `mk_srv_info.py`,
@@ -499,7 +555,9 @@ use a high-resolution waitable timer, since a plain sleep ends at the next timer
 - `server/mk_http.py`, `mk_gate.py` - the HTTP layer and the request gate; `mk_chat.py` - the chat request and reply;
   `mk_anthropic.py`, `mk_responses.py` - the other two APIs' translation to and from them
 - `server/mk_engine.py`, `mk_media.py`, `mk_template.py`, `mk_slots.py` - the engine's binding, image and video input,
-  chat templates, the slot scheduler; `mk_limits.py`, `mk_log.py`, `mk_errors.py` - shared by the others
+  chat templates, the slot scheduler; `mk_limits.py`, `mk_log.py`, `mk_errors.py` - shared by the others;
+  `mk_screen.py` - the console's [full-screen view](SERVER.md#the-full-screen-view) (`scripts/console_demo.py` shows it
+  on made-up requests, without a model or a GPU)
 - `main.cu` - CLI (tokenization via libllama)
 - `compat_win32.h` / `.cpp`, `vision/win32.h` / `.cpp`, `build.ps1` - the native Windows build
 - `draft_vocab_56k.bin` - MTP draft-head token subset (int32 ids, the default); `draft_vocab_32k.bin` - the earlier one
@@ -511,7 +569,8 @@ use a high-resolution waitable timer, since a plain sleep ends at the next timer
 - `vision/vit_cpu.{h,cpp}` - the vision tower in fp32 with AVX2 / FMA kernels (the `cpu` backend)
 - `vision/mkv_cli.cpp` - encodes images from the command line (grid, time, rows)
 - `vision/vit_check.cpp` - test: vit_cpu against libmtmd (pixels, rows, times; `--pair`: video frame pairs);
-  `vision/vit_ref.py` - the fp64 reference
+  `vision/vit_ref.py` - the fp64 reference; `vision/hf_ref.py` - Hugging Face transformers' tower and M-RoPE positions
+  (orientation and layout)
 - `tools/vision_ref.cpp` - llama.cpp's distributions for an image prompt + the image rows it fed (`--kld-images`)
 - `bench/` - benchmarks ([BENCHMARKS.md](BENCHMARKS.md#reproducing)); `tests/` - server tests (no GPU needed)
 

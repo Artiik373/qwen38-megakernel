@@ -14,7 +14,10 @@ sent fresh.
 ## What every client needs
 
 - **Base URL:** `http://127.0.0.1:8080/v1` with the launchers' default port; Claude Code takes it without `/v1`.
-- **API key:** any non-empty value; the server checks none.
+- **API key:** any non-empty value, or the server's key when it runs with one (`--api-key`). Set it in the client's own
+  key setting or variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `MK_CLIENT_KEY` in the configs below, a name only
+  the client reads), not in `MK_API_KEY`: that is the server's variable, so a shell that exports it for a client starts
+  the server with that value as its key (and, with `--host 0.0.0.0`, without the warning that it has none).
 - **Model id:** the GGUF's file name, as `GET /v1/models` reports it (`Qwen3.8-27B-UD-Q4_K_XL.gguf` below). The server
   serves one model and does not check the `model` field, but clients look the id up in their own model tables and find
   nothing, so:
@@ -50,9 +53,9 @@ Tested: 2.1.306. Route: `POST /v1/messages` (streamed, `?beta=true`) and
 
 ```sh
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8080          # no /v1
-export ANTHROPIC_API_KEY=sk-local                        # any value
+export ANTHROPIC_API_KEY=sk-local                        # any value (or the server's --api-key)
 export ANTHROPIC_MODEL=Qwen3.8-27B-UD-Q4_K_XL.gguf
-export ANTHROPIC_SMALL_FAST_MODEL=$ANTHROPIC_MODEL
+export ANTHROPIC_SMALL_FAST_MODEL=$ANTHROPIC_MODEL       # older versions (deprecated: the HAIKU one replaces it)
 export ANTHROPIC_DEFAULT_HAIKU_MODEL=$ANTHROPIC_MODEL
 export ANTHROPIC_DEFAULT_SONNET_MODEL=$ANTHROPIC_MODEL
 export ANTHROPIC_DEFAULT_OPUS_MODEL=$ANTHROPIC_MODEL
@@ -85,7 +88,7 @@ claude --exclude-dynamic-system-prompt-sections
 
 ## Codex CLI
 
-Tested: 0.163.0. Route: `POST /v1/responses` only (Codex removed its chat-completions wire API).
+Tested: 0.163.0. Route: `POST /v1/responses` only (Codex has no chat-completions wire API).
 
 In `~/.codex/config.toml`:
 
@@ -99,7 +102,7 @@ show_raw_agent_reasoning = true    # show the thinking (not in exec --json outpu
 name = "qwen38-megakernel"
 base_url = "http://127.0.0.1:8080/v1"
 wire_api = "responses"
-env_key = "MK_API_KEY"             # set MK_API_KEY to any value
+env_key = "MK_CLIENT_KEY"          # the variable Codex reads its key from: set it to any value
 ```
 
 - **Needed:** the provider block with `wire_api = "responses"`.
@@ -107,7 +110,9 @@ env_key = "MK_API_KEY"             # set MK_API_KEY to any value
   found"); `show_raw_agent_reasoning` to see the thinking: the server returns the reasoning as text and generates no
   reasoning summaries.
 - **Effort:** `model_reasoning_effort` low, medium, high (= xhigh, the template's default) and xhigh work; minimal is
-  low; max and ultra are taken as xhigh; none turns thinking off.
+  low; max and ultra are taken as xhigh; none turns thinking off. Unsloth's template (its GGUFs') reads high as xhigh;
+  under Qwen's original template, in some fine-tunes' GGUFs, which refuses high, the server sends xhigh for it
+  ([SERVER.md](SERVER.md#chat-template)).
 - **Side requests:** none seen; every Codex request carries its tools.
 - **Tasks run:** create a file, find and fix a failing test, a `codex exec resume` follow-up that adds a function and
   its test, a question about a 4,900-line file read in chunks (to 69k tokens of context), an image (`-i` and Codex's
@@ -166,7 +171,7 @@ In `~/.pi/agent/models.json`:
     "mk": {
       "baseUrl": "http://127.0.0.1:8080/v1",
       "api": "openai-completions",
-      "apiKey": "$MK_API_KEY",
+      "apiKey": "$MK_CLIENT_KEY",
       "models": [
         {
           "id": "Qwen3.8-27B-UD-Q4_K_XL.gguf",
@@ -206,7 +211,7 @@ In `~/.dsh/cordis.patch.yml`:
     providers:
       mk:
         displayName: Qwen3.8 megakernel
-        apiKeyEnv: MK_API_KEY
+        apiKeyEnv: MK_CLIENT_KEY
         api: openai-completions
         baseURL: http://127.0.0.1:8080/v1
         models:
@@ -240,7 +245,7 @@ In `~/.dsh/cordis.patch.yml`:
 Tested: v0.98.1. Route: chat completions, streamed.
 
 ```sh
-crush provider add mk --type openai-compat --base-url "http://127.0.0.1:8080/v1" --api-key "$MK_API_KEY"
+crush provider add mk --type openai-compat --base-url "http://127.0.0.1:8080/v1" --api-key "$MK_CLIENT_KEY"
 crush model add mk/Qwen3.8-27B-UD-Q4_K_XL.gguf --name "Qwen3.8-27B (megakernel)" --context-window 120000 \
     --default-max-tokens 32768 --supports-images true
 ```
@@ -293,7 +298,7 @@ For images, a custom provider instead, `custom_providers/mk_local.json` in Goose
 - **Side requests:** session naming (no tools, no `max_tokens`) runs beside the session; compaction summaries (no
   tools, the conversation in the system message) run beside it too while they fit `--side-max`.
 - **Quirks:** Goose's compaction summaries think as long as they like (85 s once): the `openai` provider has no
-  per-request thinking switch (`GOOSE_THINKING_EFFORT` was not tried). Goose loads the skills and agents of other tools
+  per-request thinking switch (`GOOSE_THINKING_EFFORT` is untested). Goose loads the skills and agents of other tools
   from the user profile (`~/.claude/skills`, `~/.claude/agents`, ...) into its system prompt (~3k tokens in testing);
   on Windows it finds the profile through the Known Folder API, so a redirected `USERPROFILE` does not change that. Its
   `cmd.exe` shell cuts multi-line commands at the first newline (`GOOSE_SHELL=powershell` avoids it).
@@ -315,7 +320,7 @@ model:
 providers:
   mk:
     api: http://127.0.0.1:8080/v1
-    api_key: ${MK_API_KEY}
+    api_key: ${MK_CLIENT_KEY}
     discover_models: false
 auxiliary:
   title_generation:
@@ -375,6 +380,10 @@ Open WebUI's backend, not to the server, so no CORS setting is needed.
 - **Needed:** the connection under Admin > Settings > Connections > OpenAI: `http://127.0.0.1:8080/v1`, any key.
   `OPENAI_API_BASE_URL` in the environment only counts on Open WebUI's first start; afterwards every setting lives in
   its database.
+- **In Docker** (Open WebUI's image): `127.0.0.1` inside the container is the container itself. With Docker Desktop the
+  host is `http://host.docker.internal:8080/v1`, and the server needs `MK_ALLOW_HOSTS=host.docker.internal` (a host
+  name that is not localhost or an IP address gets a 403). With Docker on Linux use the bridge's address, e.g.
+  `http://172.17.0.1:8080/v1`, with the server listening there (`MK_HOST=172.17.0.1`, or `0.0.0.0` and an `MK_API_KEY`).
 - **Recommended, task settings** (Admin > Settings > Interface): task model parameters `{"reasoning_effort": "none"}`
   (follow-up suggestions think 1-2k tokens otherwise), and title / tags templates that quote only the end of the chat:
   the default templates with `{{MESSAGES:END:2|middletruncate:1500}}` (title) and

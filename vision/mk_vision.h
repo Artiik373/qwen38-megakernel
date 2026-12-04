@@ -1,13 +1,14 @@
 // CPU vision encoder for the megakernel server: an image file in memory -> input-embedding rows for MKEngine's
 // prefill (MKImage), computed entirely on the CPU (no GPU memory). Projector "qwen3vl_merger" (the Qwen3.5 / 3.6 /
-// 3.8 vision towers). Decoding (stb_image) and preprocessing (smart resize, padded bilinear, normalisation) are
-// llama-server's, bit for bit, so an image gets the same grid and pixels as with llama-server --mmproj.
+// 3.8 vision towers). Decoding (stb_image) and preprocessing (smart resize rounding half to even, Pillow's bicubic
+// straight to that size, normalisation) are libmtmd's (llama.cpp v1.0.0's llama-server's, as Hugging Face's processor),
+// bit for bit.
 // Backends:
 //   cpu   vit_cpu.cpp: the tower in fp32 with AVX2 / FMA kernels (x86-64 with AVX2 + FMA: Zen 2+, Haswell+), weights
 //         widened from the mmproj's type (BF16 / F16 exactly). On a Ryzen 9 5900XT ~1.5x faster than libmtmd and
 //         within ~1e-5 (relative) of an fp64 forward, where libmtmd (BF16 GEMM inputs, fp16 K / V) is ~2e-2.
 //   mtmd  libmtmd's encoder (llama.cpp's own, any CPU it builds for).
-//   auto  cpu when the CPU and the mmproj allow it, else mtmd.
+//   auto  cpu when the CPU has AVX2 + FMA (an mmproj it refuses is an error, not retried with mtmd), else mtmd.
 //
 // Lifecycle: mkv_new (load the mmproj) -> per image mkv_image_load (decode + preprocess: the token grid is known here,
 // before any encoding) -> mkv_image_encode (the expensive part; once per image) -> mkv_image_rows -> mkv_image_free.
@@ -26,8 +27,9 @@ typedef struct mkv_image mkv_image;
 enum { MKV_BACKEND_AUTO = 0, MKV_BACKEND_MTMD = 1, MKV_BACKEND_CPU = 2 };
 
 struct mkv_params {
-    int n_threads;   // encoder threads (<= 0: every logical CPU but two: SMT siblings help on Zen 3, and the two left
-                     // free keep another busy thread, e.g. the server's GPU keep-warm, from stalling the pinned workers)
+    int n_threads;   // encoder threads (<= 0: every logical CPU but two, on Linux of those the process may run on: SMT
+                     // siblings help on Zen 3, and the two left free keep another busy thread, e.g. the server's GPU
+                     // keep-warm, from stalling the pinned workers)
     int min_tokens;  // image-token limits of the resize (<= 0: the projector's defaults, as llama-server: 8 / 4096)
     int max_tokens;
     int flash_attn;  // mtmd backend: -1 auto (llama-server's default), 0 off, 1 on
@@ -52,12 +54,13 @@ int mkv_backend(const mkv_ctx * ctx);
 // Decodes (stb_image: PNG, JPEG, GIF (first frame) or BMP; still WebP with the system's libwebp.so.7, Linux; other
 // formats are refused) and preprocesses an image; NULL
 // on error. The grid is final here.
-// An image of more than MK_IMAGE_MAX_PIXELS pixels (environment, read by mkv_new; default 100,000,000) is refused from
-// its header, before decoding.
+// An image of more than MK_IMAGE_MAX_PIXELS pixels (environment, read by mkv_new; default 100,000,000) or with an
+// aspect ratio over 200 (as Hugging Face's Qwen-VL processor) is refused from its header, before decoding.
 mkv_image * mkv_image_load(mkv_ctx * ctx, const unsigned char * data, size_t len);
 // Video: one frame, or a pair of consecutive frames (Qwen-VL's temporal patch of 2: llama.cpp's merged frame pair, one
 // grid of tokens for both), from raw RGB8 pixels (nx * ny * 3 bytes each, as ffmpeg's rgb24); rgb1 NULL: one frame,
-// which is encoded exactly as a still image of these pixels. Each frame is preprocessed as an image (smart resize);
+// which is encoded exactly as a still image of these pixels. Each frame is checked and preprocessed as an image (the
+// pixel cap and the aspect ratio, smart resize);
 // max_tokens > 0: that token limit instead of the context's max_tokens (cpu backend only; mtmd: an error). Then as an
 // image: mkv_image_grid / mkv_image_encode / mkv_image_rows / mkv_image_free. NULL on error.
 mkv_image * mkv_frames_load(mkv_ctx * ctx, const unsigned char * rgb0, const unsigned char * rgb1, int nx, int ny, int max_tokens);

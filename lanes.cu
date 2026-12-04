@@ -107,8 +107,8 @@ void MKEngine::Impl::slots_ok(const std::vector<int> & slots) {
 void MKEngine::Impl::ck_slots_free(std::vector<CkSlot> & v) noexcept {
     for (CkSlot & s : v) {
         if (s.ev) cudaEventDestroy(s.ev);
-        if (s.mem) cudaFreeHost(s.mem);
-        if (s.ring) cudaFreeHost(s.ring);
+        if (s.mem) mk_host_free(s.mem);
+        if (s.ring) mk_host_free(s.ring);
     }
     v.clear();
 }
@@ -118,7 +118,7 @@ void MKEngine::Impl::slots_undo(size_t na, size_t ab) noexcept {
     cudaDeviceSynchronize();
     for (Lane & l : lanes) {
         ck_slots_free(l.ck);
-        if (l.ctl_eg_host) cudaFreeHost(const_cast<Ctl *>(l.ctl_eg_host));
+        if (l.ctl_eg_host) mk_host_free(const_cast<Ctl *>(l.ctl_eg_host));
     }
     lanes.clear();
     for (size_t i = na; i < allocs.size(); i++) use_pool ? cudaFreeAsync(allocs[i], 0) : cudaFree(allocs[i]);
@@ -136,7 +136,7 @@ auto MKEngine::Impl::ck_new_slots(int n) -> std::vector<CkSlot> {
     const size_t nf = CK_NS + CK_NC + CK_NH;
     for (int i = 0; i < n; i++) {
         CkSlot s;
-        if (cudaHostAlloc(&s.mem, nf * 4, cudaHostAllocMapped) != cudaSuccess) {
+        if (mk_host_alloc(&s.mem, nf * 4, cudaHostAllocMapped) != cudaSuccess) {
             cudaGetLastError();
             fprintf(stderr, "[mk] warning: no pinned host memory for slot checkpoint %d: keeping %d\n", i + 1, i);
             break;
@@ -152,7 +152,7 @@ auto MKEngine::Impl::ck_new_slots(int n) -> std::vector<CkSlot> {
             ck_slots_free(v);
             throw;
         }
-        if (ring_bytes_ck > 0 && cudaHostAlloc(reinterpret_cast<void **>(&s.ring), ring_bytes_ck, cudaHostAllocDefault) != cudaSuccess) {
+        if (ring_bytes_ck > 0 && mk_host_alloc(reinterpret_cast<void **>(&s.ring), ring_bytes_ck, cudaHostAllocDefault) != cudaSuccess) {
             cudaGetLastError();
             s.ring = nullptr; // (as ck_alloc's: restores of this checkpoint refill the rings, not exact)
             fprintf(stderr, "[mk] warning: no pinned host memory for a slot checkpoint's KV window rings: its restores refill them (not exact)\n");
@@ -182,6 +182,7 @@ size_t MKEngine::Impl::lane_bytes(int lctx) const { // (slots_open's device buff
 int MKEngine::Impl::slots_open(int n, int lctx) {
     if (!lanes.empty()) throw std::runtime_error("slots are open already");
     if (dspine) throw std::runtime_error("slots (--agents): not supported with the DSpine drafter (MK_DSPINE / --dspine)");
+    if (sw_on) throw std::runtime_error("slots: a side request is running"); // (side_begin refuses open slots likewise)
     if (n < 1 || n > NSEQ) throw std::runtime_error("slots: 1 .. " + std::to_string(NSEQ));
     // (2+ lanes run batched passes of MAXT rows, two lanes always: embed_prologue skips the rows past a smaller grid)
     if (n >= 2 && nsm < mk_min_grid(MAXT))
@@ -223,13 +224,14 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
         // the RMAX-row pass (wv.cuh "batched passes wider than MAXT rows") runs every main matrix but ffn_gate / ffn_up in
         // the wv layout, and one item per warp in every weight phase
         std::string why = wide_why();
-        if (getenv("MK_PAR_RMAX") && atoi(getenv("MK_PAR_RMAX")) <= MAXT) why = "MK_PAR_RMAX";
+        if (const auto r = mkenv::opt_int("MK_PAR_RMAX"); r && *r <= MAXT) why = "MK_PAR_RMAX";
         par_wide = why.empty();
-        fprintf(stderr, "[mk] parallel slots: batched passes of %s\n", par_wide ? (std::to_string(RMAX) + " rows").c_str()
-                                                                           : (std::to_string(MAXT) + " rows (" + why + ")").c_str());
+        if (mk_verbose())
+            fprintf(stderr, "[mk] parallel slots: batched passes of %s\n", par_wide ? (std::to_string(RMAX) + " rows").c_str()
+                                                                               : (std::to_string(MAXT) + " rows (" + why + ")").c_str());
     }
 #endif
-    CK(cudaDeviceSynchronize());
+    wait_all("the work before the slots open", wd_long());
     // the slots' device bytes at c positions each: the lanes, + the RoPE rows when the engine's table is too short
     auto slots_need = [&](int c) {
         const size_t rope = c + KV_PAD > hb.ctx ? (size_t) (c + KV_PAD) * 32 * sizeof(float2) + 16 : 0;
@@ -238,7 +240,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     if (lctx <= 0) {
         size_t free_b = 0, total_b = 0;
         CK(cudaMemGetInfo(&free_b, &total_b));
-        const size_t reserve = (size_t) (getenv("MK_SLOT_RESERVE_MIB") ? atol(getenv("MK_SLOT_RESERVE_MIB")) : 1536) << 20;
+        const size_t reserve = (size_t) mkenv::env_ll("MK_SLOT_RESERVE_MIB", 1536) << 20;
         const size_t avail = free_b > reserve ? free_b - reserve : 0;
         int lo = 0, hi = lmax;
         while (lo < hi) {
@@ -252,9 +254,9 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     // the slots' device memory against the device's free memory (+ what the allocation pool holds unused), before any of
     // it is allocated: past it a driver with the CUDA sysmem fallback (Windows and WSL2, on by default) does not fail but
     // puts the rest in system memory, charged to Windows commit, and the KV cache is then read over PCIe (4 x 200000
-    // positions beside a ctx 8192 engine on a 24 GB GPU: ~26 GB of it, Windows commit down to 0 free, 2026-11-01).
+    // positions beside a ctx 8192 engine on a 24 GB GPU: ~26 GB of it, Windows commit down to 0 free).
     // MK_SLOT_SPILL=1: no check (the driver decides).
-    if (!(getenv("MK_SLOT_SPILL") && atoi(getenv("MK_SLOT_SPILL")) != 0)) {
+    if (mkenv::env_int("MK_SLOT_SPILL", 0) == 0) {
         const size_t need = slots_need(lctx);
         size_t free_b = 0, total_b = 0;
         CK(cudaMemGetInfo(&free_b, &total_b));
@@ -288,7 +290,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
         rope = dalloc<float2>(rt.size(), false);
         CK(cudaMemcpy(rope, rt.data(), rt.size() * sizeof(float2), cudaMemcpyHostToDevice));
     }
-    const int nck = getenv("MK_SLOT_CK") ? std::max(1, atoi(getenv("MK_SLOT_CK"))) : 2;
+    const int nck = std::max(1, std::min(64, mkenv::env_int("MK_SLOT_CK", 2))); // (1-64, as MK_CK_SLOTS)
     lanes.resize(n);
     for (int k = 0; k < n; k++) {
         Lane & l = lanes[k];
@@ -346,7 +348,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
         b.rope = rope;
         {
             Ctl * ce = nullptr;
-            CK(cudaHostAlloc(reinterpret_cast<void **>(&ce), sizeof(Ctl), cudaHostAllocMapped));
+            CK(mk_host_alloc(reinterpret_cast<void **>(&ce), sizeof(Ctl), cudaHostAllocMapped));
             memset(ce, 0, sizeof(Ctl));
             l.ctl_eg_host = ce;
             CK(cudaHostGetDevicePointer(reinterpret_cast<void **>(&b.ctl_eg), ce, 0));
@@ -364,7 +366,7 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
         seq.clear();
         lane_out();
 #if MK_TEST_SLOTS_FAIL
-        if (getenv("MK_TEST_SLOTS_FAIL_AT") && atoi(getenv("MK_TEST_SLOTS_FAIL_AT")) == k) {
+        if (const auto f = mkenv::opt_int("MK_TEST_SLOTS_FAIL_AT"); f && *f == k) {
             fprintf(stderr, "[mk] MK_TEST_SLOTS_FAIL: slots_open fails after lane %d\n", k);
             throw MKCudaError("MK_TEST_SLOTS_FAIL: slots_open failed after lane " + std::to_string(k));
         }
@@ -373,15 +375,14 @@ int MKEngine::Impl::slots_open(int n, int lctx) {
     dv_reset();
     dv_frozen = true;
     undo.done = true;
-    bool lowbit = false;
-    for (int w = 0; w < 2; w++)
-        for (int sl = 0; sl < kv_slots; sl++) lowbit |= hb.kvb[w][sl] != 8 || (w ? hb.kvrv[sl] : hb.kvr[sl]);
     int ck_rings = 0;
     for (const CkSlot & c : lanes[0].ck) ck_rings += c.ring != nullptr;
-    fprintf(stderr, "[mk] %d parallel slots of %d positions (%s KV%s: %.2f GB, %.2f GB each in all, %zu checkpoints each",
-            n, lctx, lowbit ? "MK_KV" : "q8", hb.kvwin > 0 ? " + MK_KV_WIN rings" : "", lane_kv_bytes(lctx) / 1e9,
-            lane_bytes(lctx) / 1e9, lanes[0].ck.size());
-    if (ring_bytes_ck > 0) fprintf(stderr, ", %d with the window rings, %.1f MiB pinned host each", ck_rings, ring_bytes_ck / 1048576.0);
+    fprintf(stderr, "[mk] KV cache %s, %.2f GB for each of %d parallel slots of %s positions (%.2f GB with its state",
+            kv_label().c_str(), lane_kv_bytes(lctx) / 1e9, n, grouped(lctx).c_str(), lane_bytes(lctx) / 1e9);
+    if (mk_verbose()) {
+        fprintf(stderr, "; %zu checkpoints each", lanes[0].ck.size());
+        if (ring_bytes_ck > 0) fprintf(stderr, ", %d with the window rings, %.1f MiB pinned host each", ck_rings, ring_bytes_ck / 1048576.0);
+    }
     fprintf(stderr, ")\n");
     return lctx;
 }
@@ -471,7 +472,7 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
     for (int i = 0; i < nl; i++) {
         Lane & l = lanes[ks[i]];
         const Ctl & c = l.hctl;
-        if (c.n + MAXT + 2 >= l.ctx) continue; // (context full: no tokens)
+        if (c.n + MAXD + 2 >= l.ctx) continue; // (context full: no tokens; step_live's test, for the one lane left below)
         int T = att_cap_T(c.n, std::min(tcap, 1 + l.nd_avail));
         if (T > 5 && att_cap_T(c.n, MAXT) < MAXT) T = 5; // (an 8-row slot lies in one attention partition, as step_live's)
         int d = std::min(depth_top(c.n), tcap - 1);
@@ -501,7 +502,11 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
             if (li[i] >= 0) k = i;
         lane_in(ks[k]);
         std::vector<int> o;
-        step_live(o);
+        const int T = step_live(o);
+        MKStats & st = lanes[ks[k]].stats;
+        st.cycles++;
+        st.drafted += T - 1;
+        st.accepted += hctl.n_acc;
         out[k] = o;
         lane_out();
         return out;
@@ -558,6 +563,9 @@ std::vector<std::vector<int>> MKEngine::Impl::lanes_step(const std::vector<int> 
         l.dv_n = -1;
         l.all_acc = c.n_acc == Ti[i] - 1;
         l.last_acc = c.n_acc;
+        l.stats.cycles++;
+        l.stats.drafted += Ti[i] - 1;
+        l.stats.accepted += c.n_acc;
     }
     return out;
 }
@@ -588,7 +596,7 @@ int MKEngine::slot_begin(int slot, const std::vector<int> & toks, float temp, fl
         Impl::Lane & L = I.lanes[slot];
         L.first = -1;
         L.pend.clear();
-        if ((int) toks.size() + 8 > I.ctx) throw std::runtime_error("prompt exceeds the slot's context");
+        if (toks.size() + 8 > (size_t) I.ctx) throw std::runtime_error("prompt exceeds the slot's context");
         if (L.dead) { // (a failed call left its state undefined: from scratch, nothing reused)
             reset();
             L.dead = false;
@@ -689,7 +697,13 @@ std::vector<std::vector<int>> MKEngine::slots_step(const std::vector<int> & slot
             I.lane_in(ks[0]);
             std::vector<int> o;
             const Ctl & c = I.hctl;
-            if (c.n + MAXD + 2 < I.ctx) step(o); // (else full: no tokens)
+            if (c.n + MAXD + 2 < I.ctx) { // (else full: no tokens)
+                const int T = I.step_live(o); // (the slot's counters only: stats are the engine's own sequence's)
+                MKStats & st = I.lanes[ks[0]].stats;
+                st.cycles++;
+                st.drafted += T - 1;
+                st.accepted += c.n_acc;
+            }
             out[at[0]] = o;
         } else if (ks.size() >= 2) {
             const auto r = I.lanes_step(ks); // (a failure there: every lane in ks, the batched launch wrote them all)
@@ -713,6 +727,11 @@ std::vector<int> MKEngine::slot_sequence(int slot) {
     MK_LANE_OUT();
     p_->lane_in(slot);
     return p_->seq;
+}
+
+MKStats MKEngine::slot_stats(int slot) const {
+    if (slot < 0 || slot >= (int) p_->lanes.size()) throw std::runtime_error("no slot " + std::to_string(slot));
+    return p_->lanes[slot].stats;
 }
 
 std::vector<float> MKEngine::slot_h(int slot) {

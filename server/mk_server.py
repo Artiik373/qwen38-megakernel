@@ -26,13 +26,13 @@ Limits (environment): MK_MAX_BODY_MB (request body, Content-Length or chunked, d
 request, default 32),
 MK_MAX_VIDEO_FRAMES (video frames per request, default 256), MK_TIMEOUT_S (a connection that sends and takes nothing
 for this long is closed, default 600, 0 = never), MK_REQUEST_TIMEOUT_S (a request must arrive within this long of its
-first byte, default 300, 0 = no limit), MK_MAX_INFLIGHT_MB (request bodies in memory at once, default 256: past it a
-503), MK_MAX_CONNECTIONS (open connections, default 256: past it a 503); --api-key / MK_API_KEY requires that key on
-every request but /health;
+first byte, default 300, 0 = no limit), MK_MAX_INFLIGHT_MB (request bodies in memory at once, default 256 or
+2 x MK_MAX_BODY_MB when larger: past it a 503), MK_MAX_CONNECTIONS (open connections, default 256: past it a 503);
+--api-key / MK_API_KEY requires that key on every request but GET /health;
 the image library refuses images over MK_IMAGE_MAX_PIXELS (default 100,000,000) before decoding them. A request
-whose client disconnects stops at the next prefill chunk (2048 tokens) or engine cycle. A connection the server closes
-while the client is still sending (an early 4xx for a body it does not read) is half-closed and drained first (bounded),
-so the client reads the answer instead of a connection reset.
+whose client disconnects stops at the next prefill chunk (MK_PF_CAP tokens, 2048 by default) or engine cycle. A
+connection the server closes while the client is still sending (an early 4xx for a body it does not read) is half-closed
+and drained first (bounded), so the client reads the answer instead of a connection reset.
 """
 import argparse
 import json
@@ -43,13 +43,17 @@ import threading
 import traceback
 
 import mk_limits
+import mk_log
+import mk_screen
 from mk_chat import REASONING_FORMATS, TEMPLATE_KWARGS
 from mk_core import Server, SlotServer
 from mk_gate import Gate, GatedHandler, exposure_warning
 from mk_http import listen, make_handler, make_loading_handler
-from mk_limits import DEF_MIN_P, DEF_TEMP, DEF_TOP_K, DEF_TOP_P, TIMEOUT_S, TOPK_MAX, env_int
+from mk_limits import TIMEOUT_S, env_int
 from mk_log import CON, log
-from mk_template import ChatTemplateArg, chat_template_source
+from mk_media import VideoDecoder, video_codecs
+from mk_srv_prompt import thinking_flag_error
+from mk_template import ChatTemplateArg, chat_template_source, jinja2_too_old
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -105,8 +109,8 @@ def gguf_text_limits(path):
                     skip(vt)
                 if longest is not None and arch and f"{arch}.context_length" in ctxs:
                     break
-    except (OSError, EOFError, KeyError, struct.error):
-        pass
+    except (OSError, EOFError, KeyError, struct.error, ValueError, OverflowError, MemoryError, RecursionError):
+        pass  # (a malformed file: the engine's loader refuses it with its message)
     return (ctxs.get(f"{arch}.context_length") if arch else None), longest
 
 
@@ -125,8 +129,9 @@ def main():
                          "get a 403 (default: none, only the server's own origin; clients that are not web pages send no "
                          "Origin and are not affected)")
     ap.add_argument("--api-key", default=os.environ.get("MK_API_KEY") or None, metavar="KEY",
-                    help="require this key on every request but /health, as 'Authorization: Bearer KEY' or 'x-api-key: "
-                         "KEY'; others get a 401 (env MK_API_KEY, which keeps the key out of the process list)")
+                    help="require this key on every request but GET /health, as 'Authorization: Bearer KEY' or "
+                         "'x-api-key: KEY'; others get a 401; ASCII only (env MK_API_KEY, which keeps the key out of "
+                         "the process list)")
     ap.add_argument("-c", "--ctx", type=int, default=None,
                     help="context positions (default 32768; with --agents: per slot, 0 = the most that fit, the default "
                          "there)")
@@ -149,8 +154,9 @@ def main():
                          "time; env MK_AGENTS)")
     ap.add_argument("--parallel", "-np", type=int, default=0, metavar="N",
                     help="--agents N with -c the context of each slot, default 32768 (llama-server's and open-jet's option)")
-    ap.add_argument("--ck-every", type=int, default=4096,
-                    help="DeltaNet checkpoint every N prompt tokens (0: off); see MK_CK_SLOTS for the pool size")
+    ap.add_argument("--ck-every", type=int, default=env_int("MK_CK_EVERY", 4096, 0),
+                    help="DeltaNet checkpoint every N prompt tokens (0: off; env MK_CK_EVERY); see MK_CK_SLOTS for the "
+                         "pool size")
     ap.add_argument("--ck-msgs", type=int, default=1, help="DeltaNet checkpoint at each message start (1/0)")
     ap.add_argument("--ck-pin", type=int, default=1,
                     help="pin the DeltaNet checkpoint at the end of a prompt's system message (and where a new session "
@@ -195,17 +201,18 @@ def main():
                          "(env MK_REASONING_FORMAT)")
     ap.add_argument("--chat-template-kwargs", default=os.environ.get("MK_CHAT_TEMPLATE_KWARGS") or None, metavar="JSON",
                     help="defaults for every request's chat_template_kwargs (a JSON object of "
-                         + ", ".join(TEMPLATE_KWARGS) + "; the request's own win), e.g. '{\"enable_thinking\": false}' "
+                         + ", ".join(TEMPLATE_KWARGS) + "; enable_thinking true, false or null; the request's "
+                         "own win), e.g. '{\"enable_thinking\": false}' "
                          "(env MK_CHAT_TEMPLATE_KWARGS)")
-    ap.add_argument("--temp", type=float, default=DEF_TEMP, metavar="T",
-                    help=f"sampling temperature of a request without one (0: greedy; default {DEF_TEMP:g})")
-    ap.add_argument("--top-p", type=float, default=DEF_TOP_P, metavar="P",
-                    help=f"top-p of a request without one (default {DEF_TOP_P:g})")
-    ap.add_argument("--top-k", type=int, default=DEF_TOP_K, metavar="K",
-                    help=f"top-k of a request without one (<= 0: off, the engine's maximum {TOPK_MAX}; "
-                         f"default {DEF_TOP_K})")
-    ap.add_argument("--min-p", type=float, default=DEF_MIN_P, metavar="P",
-                    help=f"min-p of a request without one (default {DEF_MIN_P:g})")
+    ap.add_argument("--temp", type=float, default=mk_limits.DEF_TEMP, metavar="T",
+                    help=f"sampling temperature of a request without one (0: greedy; default {mk_limits.DEF_TEMP:g})")
+    ap.add_argument("--top-p", type=float, default=mk_limits.DEF_TOP_P, metavar="P",
+                    help=f"top-p of a request without one (default {mk_limits.DEF_TOP_P:g})")
+    ap.add_argument("--top-k", type=int, default=mk_limits.DEF_TOP_K, metavar="K",
+                    help=f"top-k of a request without one (<= 0: off, the engine's maximum {mk_limits.TOPK_MAX}; "
+                         f"default {mk_limits.DEF_TOP_K})")
+    ap.add_argument("--min-p", type=float, default=mk_limits.DEF_MIN_P, metavar="P",
+                    help=f"min-p of a request without one (default {mk_limits.DEF_MIN_P:g})")
     ap.add_argument("--mmproj", default=None,
                     help="vision projector GGUF (e.g. mmproj-*.gguf): image_url inputs, encoded on the CPU (no VRAM)")
     ap.add_argument("--vision-lib", default=os.path.join(os.path.dirname(HERE), LIB_VISION))
@@ -218,26 +225,54 @@ def main():
                     help="maximum tokens per image (0: the mmproj's default, 4096 for Qwen3.x; fewer encode faster)")
     ap.add_argument("--image-cache", type=int, default=8,
                     help="images kept decoded / encoded for reuse (a request holds all of its own while it runs)")
-    ap.add_argument("--video-fps", type=float, default=4.0,
+    ap.add_argument("--image-cache-mb", type=int, default=env_int("MK_IMAGE_CACHE_MB", 2048, 0), metavar="MB",
+                    help="most host memory in MB the cached images hold between requests (their rows: ~20 KB per "
+                         "token); the images of running requests count and stay (env MK_IMAGE_CACHE_MB; 0: no limit "
+                         "but --image-cache)")
+    ap.add_argument("--video-fps", type=float, default=2.0,
                     help="video input (input_video / video_url parts; --mmproj and ffmpeg): frames sampled per second "
-                         "(llama.cpp's default 4); every two frames are one grid of tokens")
+                         "(Qwen3-VL's 2, as Hugging Face's processor and llama.cpp); every two frames are one grid of "
+                         "tokens")
     ap.add_argument("--video-max-tokens", type=int, default=0,
                     help="maximum tokens per video frame (pair) (0: --image-max-tokens, as llama.cpp; fewer encode faster "
                          "and fit longer clips; cpu vision backend)")
     ap.add_argument("--video-cache", type=int, default=2,
                     help="videos kept decoded / encoded for reuse by the next requests of a conversation")
+    ap.add_argument("--video-cache-mb", type=int, default=env_int("MK_VIDEO_CACHE_MB", 5120, 0), metavar="MB",
+                    help="most host memory in MB the cached videos hold between requests (~20 KB per token: the "
+                         "default holds one clip as long as the model's whole context); the videos of running requests "
+                         "count and stay (env MK_VIDEO_CACHE_MB; 0: no limit but --video-cache)")
+    ap.add_argument("--video-codecs", default=os.environ.get("MK_VIDEO_CODECS") or VideoDecoder.CODECS, metavar="LIST",
+                    help="the ffmpeg decoders a client's video may use, comma-separated (`ffmpeg -decoders`), instead "
+                         "of the default list: each one parses untrusted files (env MK_VIDEO_CODECS; default "
+                         f"{VideoDecoder.CODECS}; docs/SERVER.md#video-decoders)")
     ap.add_argument("--ffmpeg", default=None,
                     help="ffmpeg executable (or its directory) for video input (env MK_FFMPEG; default: ffmpeg on PATH, "
                          "else the imageio-ffmpeg package's)")
+    ap.add_argument("-v", "--verbose", action="store_true", default=os.environ.get("MK_VERBOSE", "0") not in ("", "0"),
+                    help="the console's details too: the engine's load steps and libllama's vocabulary log, the host "
+                         "cache's parks, restores and evictions (env MK_VERBOSE=1)")
+    ap.add_argument("--plain", action="store_true", default=os.environ.get("MK_PLAIN", "0") not in ("", "0"),
+                    help="on a terminal too, the console as log lines with a status line, not the full-screen view "
+                         "(env MK_PLAIN=1)")
     args = ap.parse_args()
     if args.dspine:
         os.environ["MK_DSPINE"] = args.dspine  # (read by the engine's constructor)
+    if args.verbose:
+        os.environ["MK_VERBOSE"] = "1"  # (the engine reads it at its load)
+        mk_log.VERBOSE = True
     if args.parallel < 0 or args.agents < 0:
         ap.error("--agents / --parallel: expected a number of slots >= 0")
     if args.ctx is None:  # (--agents: the most that fits in each slot; --parallel, as open-jet's: 32768 each)
         args.ctx = 0 if args.agents > 0 and not args.parallel else 32768
     if args.parallel:
         args.agents = args.parallel
+    # (the engine's load lines: with slots its own sequence is the warm-up's only; a shell's MK_AGENTS under --agents 0
+    # must not hide the KV line of the one sequence)
+    if args.agents > 0:
+        os.environ["MK_AGENTS"] = str(args.agents)
+    else:
+        os.environ.pop("MK_AGENTS", None)
     if args.agents > 0:
         if args.kv == "f16":
             ap.error("--agents: the parallel slots need the q8_0 KV cache (--kv q8 or auto)")
@@ -254,13 +289,21 @@ def main():
         os.environ.setdefault("MK_CK_SLOTS", "1")
         for k in ("MK_PF_MIX", "MK_PF_CHUNK", "MK_PF_SOLO"):  # (the slot scheduler's: checked before the model loads)
             env_int(k, 0, 0)
+    elif args.ctx <= 0:  # (the engine refuses it too, after the model's load)
+        ap.error("--ctx: expected positions > 0 (0, the most that fit, is for --agents' slots)")
     if not 0 < args.video_fps <= 30:
         ap.error("--video-fps: expected a rate in (0, 30]")
     if args.video_max_tokens and args.video_max_tokens < max(8, args.image_min_tokens):
         ap.error("--video-max-tokens: expected 0 or at least 8 (and --image-min-tokens)")
-    for k in ("side_max", "park_mib", "park_min", "park_cks"):
+    for k in ("side_max", "park_mib", "park_min", "park_cks", "image_cache_mb", "video_cache_mb"):
         if getattr(args, k) < 0:
             ap.error(f"--{k.replace('_', '-')}: expected a number >= 0")
+    try:
+        args.video_codecs = video_codecs(args.video_codecs)
+    except ValueError as e:
+        ap.error(f"--video-codecs (MK_VIDEO_CODECS): {e}")
+    if args.mmproj and args.video_codecs != VideoDecoder.CODECS:
+        log(f"video decoders: {args.video_codecs.replace(',', ', ')} (--video-codecs, instead of the default list)")
     if args.content_specials not in ("text", "parse"):  # (an MK_CONTENT_SPECIALS default is not checked by choices)
         ap.error(f"MK_CONTENT_SPECIALS: expected text or parse, not {args.content_specials!r}")
     if args.reasoning_format not in REASONING_FORMATS:
@@ -273,12 +316,14 @@ def main():
         if not isinstance(kw, dict) or set(kw) - set(TEMPLATE_KWARGS):
             ap.error(f"--chat-template-kwargs: a JSON object of {', '.join(TEMPLATE_KWARGS)} (the keys the server hands to "
                      "the template)")
+        if thinking_flag_error(kw):
+            ap.error(f"--chat-template-kwargs: {thinking_flag_error(kw)}")
         args.chat_template_kwargs = kw
         log(f"chat template kwargs: {json.dumps(kw)} (under each request's)")
     if args.reasoning_format != "auto":
         log(f"reasoning format: {args.reasoning_format}")
-    if args.temp < 0:
-        ap.error("--temp: expected a temperature >= 0")
+    if not 0 <= args.temp <= mk_limits.FLT_MAX:  # (NaN and inf too: every request without a temperature would be a 400)
+        ap.error("--temp: expected a temperature >= 0 (0: greedy)")
     if not 0 < args.top_p <= 1:
         ap.error("--top-p: expected a value in (0, 1]")
     if args.top_k > mk_limits.TOPK_MAX:
@@ -287,9 +332,7 @@ def main():
         ap.error("--min-p: expected a value in [0, 1]")
     sampling = (args.temp, args.top_p, args.top_k, args.min_p)
     if sampling != (mk_limits.DEF_TEMP, mk_limits.DEF_TOP_P, mk_limits.DEF_TOP_K, mk_limits.DEF_MIN_P):
-        # (the request modules bound these names by value at import: set them there too)
-        for mod in (mk_limits, *(sys.modules[n] for n in ("mk_responses", "mk_srv_gen", "mk_srv_info") if n in sys.modules)):
-            mod.DEF_TEMP, mod.DEF_TOP_P, mod.DEF_TOP_K, mod.DEF_MIN_P = sampling
+        mk_limits.DEF_TEMP, mk_limits.DEF_TOP_P, mk_limits.DEF_TOP_K, mk_limits.DEF_MIN_P = sampling
         log(f"sampling defaults: temp {args.temp:g} top_p {args.top_p:g} top_k {args.top_k} min_p {args.min_p:g} "
             "(under each request's)")
     args.chat_template_src = None  # (before the port opens: a bad template fails at once, not after the model load)
@@ -311,7 +354,9 @@ def main():
     GatedHandler.timeout = env_int("MK_TIMEOUT_S", TIMEOUT_S, 0) or None  # (StreamRequestHandler applies it)
     mk_limits.REQUEST_TIMEOUT_S = env_int("MK_REQUEST_TIMEOUT_S", mk_limits.REQUEST_TIMEOUT_S, 0)
     mk_limits.MAX_BODY_MB = env_int("MK_MAX_BODY_MB", mk_limits.MAX_BODY_MB)
-    mk_limits.MAX_INFLIGHT_MB = max(env_int("MK_MAX_INFLIGHT_MB", mk_limits.MAX_INFLIGHT_MB), mk_limits.MAX_BODY_MB)  # (a largest body always fits)
+    # (unset: room for two of the largest bodies; set: a largest body always fits)
+    inflight = env_int("MK_MAX_INFLIGHT_MB", max(mk_limits.MAX_INFLIGHT_MB, 2 * mk_limits.MAX_BODY_MB))
+    mk_limits.MAX_INFLIGHT_MB = max(inflight, mk_limits.MAX_BODY_MB)
     mk_limits.MAX_CONNECTIONS = env_int("MK_MAX_CONNECTIONS", mk_limits.MAX_CONNECTIONS)
     mk_limits.MAX_IMAGES = env_int("MK_MAX_IMAGES", mk_limits.MAX_IMAGES)
     mk_limits.MAX_VIDEO_FRAMES = env_int("MK_MAX_VIDEO_FRAMES", mk_limits.MAX_VIDEO_FRAMES)
@@ -327,40 +372,59 @@ def main():
     # (llama-server's "Loading model"), then the handler is swapped for the real one (new connections take it)
     httpd = listen(args.host, args.port, make_loading_handler())
     httpd.gate = gate
-    log(f"listening on http://{args.host}:{args.port} (503 until the model is loaded)")
-    if gate.any_host or gate.hosts != {"localhost"}:
-        log("host names: any (--allow-host *)" if gate.any_host else f"host names: {', '.join(sorted(gate.hosts))} and IP addresses")
-    if gate.origins:
-        log(f"CORS: pages of {', '.join(sorted(gate.origins))} may call the server")
-    if gate.api_key:
-        log("API key: required on every request but /health")
-    exposed = exposure_warning(args.host, gate.api_key)
-    if exposed:
-        log("warning:", exposed)
+    # the full-screen console, on a terminal: from here to the end of main() it has the terminal, the log lines and
+    # what the engine's library writes to stderr
+    screen = None if args.plain else mk_screen.open_screen(
+        {"model": os.path.basename(args.model), "url": f"http://{args.host}:{args.port}", "ctx": args.ctx, "slots": args.agents})
+    with CON.lock:
+        CON.view = screen
     box = {}
+    try:  # (whatever ends main() from here on, the terminal is given back: close() last)
+        log(f"listening on http://{args.host}:{args.port} (503 until the model is loaded)")
+        if gate.any_host or gate.hosts != {"localhost"}:
+            log("host names: any (--allow-host *)" if gate.any_host else f"host names: {', '.join(sorted(gate.hosts))} and IP addresses")
+        if gate.origins:
+            log(f"CORS: pages of {', '.join(sorted(gate.origins))} may call the server")
+        if "null" in gate.origins:
+            log("warning: --cors-origin null: sandboxed iframes and data: / file: pages of any site may call the server")
+        if not GatedHandler.timeout:
+            log("warning: MK_TIMEOUT_S=0: a connection that sends and takes nothing is never closed")
+        if not mk_limits.REQUEST_TIMEOUT_S:
+            log("warning: MK_REQUEST_TIMEOUT_S=0: a request may take any time to arrive")
+        if gate.api_key:
+            log("API key: required on every request but GET /health")
+        exposed = exposure_warning(args.host, gate.api_key)
+        if exposed:
+            log("warning:", exposed)
+        old_jinja = jinja2_too_old()
+        if old_jinja:
+            log("warning:", old_jinja)
 
-    def load():
+        def load():
+            try:
+                srv = (SlotServer if args.agents > 0 else Server)(args)
+                box["srv"] = srv
+                httpd.RequestHandlerClass = make_handler(srv)
+            except BaseException as e:  # (the server exits: serve_forever returns)
+                box["error"] = e
+                traceback.print_exc()
+                httpd.shutdown()
+
+        threading.Thread(target=load, name="mk-load", daemon=True).start()
         try:
-            srv = (SlotServer if args.agents > 0 else Server)(args)
-            if srv.eng.exact and not args.agents:
-                log("exact reuse: on (MK_EXACT)")
-            box["srv"] = srv
-            httpd.RequestHandlerClass = make_handler(srv)
-        except BaseException as e:  # (the server exits: serve_forever returns)
-            box["error"] = e
-            traceback.print_exc()
-            httpd.shutdown()
-
-    threading.Thread(target=load, name="mk-load", daemon=True).start()
-    try:
-        httpd.serve_forever()
+            httpd.serve_forever()
+        finally:
+            CON.status("")
+            if "srv" in box:
+                box["srv"].eng.keep_warm(False)
+            httpd.server_close()
     except KeyboardInterrupt:
         pass
     finally:
-        CON.status("")
-        if "srv" in box:
-            box["srv"].eng.keep_warm(False)
-        httpd.server_close()
+        if screen is not None:
+            with CON.lock:
+                CON.view = None
+            screen.close()
     if "error" in box:
         sys.exit(f"[mk-server] startup failed: {box['error']}")
 

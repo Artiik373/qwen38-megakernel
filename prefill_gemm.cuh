@@ -17,10 +17,6 @@
 #include <cstdint>
 #include <type_traits>
 
-#ifndef MK_PF_FRAG_G
-#define MK_PF_FRAG_G -1 // (tuning) the MMA group of a stage after which the next stage's scales + fragments are made; -1: frag_g
-#endif
-
 namespace pf {
 
 #if MK_PF_INFCHK
@@ -116,10 +112,7 @@ template <int TYPE> struct HT;
 // SR: smem bytes per weight row; SEP: fp16 scales in a separate double buffer (else in the row:
 // Q6_K rows are 64 B, chunks XOR-swizzled by (row / 2) % 4, scales in the meta chunk's spare 8 B)
 template <> struct HT<TQ4K> { static constexpr int SR = 48, NS = 4; static constexpr bool SEP = true; };
-#ifndef MK_PF_NS_IQ4
-#define MK_PF_NS_IQ4 4 // (experiment) cp.async stages of the IQ4_XS kernels
-#endif
-template <> struct HT<TIQ4> { static constexpr int SR = 48, NS = MK_PF_NS_IQ4; static constexpr bool SEP = true; };
+template <> struct HT<TIQ4> { static constexpr int SR = 48, NS = 4; static constexpr bool SEP = true; };
 template <> struct HT<TIQ4NL> { static constexpr int SR = 48, NS = 4; static constexpr bool SEP = true; };
 template <> struct HT<TQ5K> { static constexpr int SR = 32, NS = 4; static constexpr bool SEP = true; }; // + SBT
 template <> struct HT<TQ51> { static constexpr int SR = 32, NS = 4; static constexpr bool SEP = true; }; // + SBT
@@ -150,7 +143,7 @@ constexpr int HMI = 1, HWR = 16 * HMI, HNWM = BM / HWR; // warp tiles: 8 warps o
 template <int NB> __host__ __device__ constexpr int hm_x() { return NB * 128; } // activation tile per stage: NB tokens x 64 halves, 16 B chunks XOR-swizzled
 template <int TYPE, int NB = BN> __host__ __device__ constexpr int hm_stage() { return HT<TYPE>::SR * BM + hm_x<NB>(); }
 // (A deeper cp.async pipeline for the narrow tiles, up to 8 stages, is no faster.)
-// At NB = 32 every type fits two CTAs per SM (<= 49,216 B smem, Q6_K's; <= 96 registers), at NB = 64 / 128 one.
+// At NB = 32 every type fits two CTAs per SM (<= 49,216 B smem, Q6_K's; <= 128 registers), at NB = 64 / 128 one.
 // Per-stage mbarriers (MBL) instead of the per-stage CTA barrier: full[b] completes when the 256 threads' copies of the
 // stage in buffer b have landed (cp.async.mbarrier.arrive), empty[b] when the 8 warps are done reading it; the copies run
 // two stages ahead (not three), so a warp waits for the others only to reuse the buffer of two stages back. Per
@@ -211,7 +204,6 @@ __device__ __forceinline__ unsigned h2u(__half2 h) { return *reinterpret_cast<un
 // The MMA group (0-3) of a stage after which the next stage's scales + fragments are made (pipelined step): tuned per
 // kernel on the microbenchmark (launcher layouts, 1024 tokens).
 __host__ __device__ constexpr int frag_g(int tg, int tu, bool glu, bool mix) {
-    if (MK_PF_FRAG_G >= 0) return MK_PF_FRAG_G;
     if (!mix) return tg == TQ5K || tg == TQ51 || tg == TQ80 || (tg == TIQ4 && !glu) || (tg == TQ4K && glu) ? 1 : 2;
     return (tg == TIQ4 && (tu == TQ5K || tu == TQ4K)) || tg == TIQ4NL || tu == TIQ4NL || (tg == TQ6K && tu == TQ6K) ? 2 : 1;
 }
@@ -799,7 +791,7 @@ __global__ void __launch_bounds__(256, 1)
     static_assert(STG == WPART + hm_x<NB>(), "stage layout");
     static_assert(NB * (BM + 4) * 4 <= (MIX ? hm_smem2<TYPE, TU, NB>() : hm_smem<TYPE, NB>()), "epilogue tile");
     constexpr int HWT = NB / (8 / HNWM), HNI = HWT / 8, XIT = NB * 8 / 256, FG = frag_g(TYPE, TU, GLU, MIX);
-    static_assert(FG >= 0 && FG < 4, "MK_PF_FRAG_G: an MMA group of the stage, 0 .. 3 (else the next stage's fragments are never made)");
+    static_assert(FG >= 0 && FG < 4, "frag_g: an MMA group of the stage, 0 .. 3 (else the next stage's fragments are never made)");
     extern __shared__ __align__(16) uint8_t sm[];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t4 = lane & 3;
     const int wm = warp % HNWM, wn = warp / HNWM; // warp tile: rows HWR wm .., tokens HWT wn ..
@@ -816,6 +808,8 @@ __global__ void __launch_bounds__(256, 1)
     HU hu;
     ha.init(tid, W, W2, row0, sbbs);
     if constexpr (MIX) hu.init(tid, Wu, nullptr, row0, sbbs + SBBA);
+    // (X rows tok0 .. tok0 + NB - 1 are read for every token tile, also past ntok in the last one: their columns are
+    // computed and dropped, so X must have the rows up to ntok rounded up to NB)
     const __half * xsrc[XIT];
     unsigned xdst[XIT];
 #pragma unroll
@@ -1004,8 +998,8 @@ __global__ void __launch_bounds__(256, 1)
         step(st + 1, std::integral_constant<int, 1>(), fb, fa);
     }
     // OUT_ADD: the y elements this thread adds to in the store loop below, loaded here (they do not depend on the tile), so
-    // their latency overlaps the last conversions and the staging through se. The loop loaded each one right before its
-    // add, behind the previous iteration's store: one exposed load latency per iteration (16 at NB = 128)
+    // their latency overlaps the last conversions and the staging through se. A load right before its add would wait
+    // behind the previous iteration's store: one exposed load latency per iteration (16 at NB = 128)
     constexpr int EIT = GLU ? 1 : NB * BM / 4 / 256;
     static_assert(GLU || NB * BM / 4 % 256 == 0, "epilogue: whole float4 iterations per thread");
     float4 yo[EIT];
@@ -1053,8 +1047,8 @@ __global__ void __launch_bounds__(256, 1)
                 *reinterpret_cast<float4 *>(uf + 4 * m) = *reinterpret_cast<const float4 *>(gp + BM / 2 + 4 * m);
             }
             __align__(16) __half hv[16];
-            // the 16 denominators first: each division below branches to its slow path (FCHK), which kept the next
-            // element's expf behind it (one latency chain per element); the same expressions per element
+            // the 16 denominators first: each division below branches to its slow path (FCHK), which would keep the
+            // next element's expf behind it (one latency chain per element); the same expressions per element
             float den[16];
 #pragma unroll
             for (int e = 0; e < 16; e++) den[e] = 1.0f + expf(-gf[e]);

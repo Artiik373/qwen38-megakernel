@@ -65,68 +65,24 @@ extern char ** environ; // (state files: the MK_* settings in the key)
 #ifndef MK_KV_EMU
 #define MK_KV_EMU 0
 #endif
-// wv: the main-pass GEMV phases run the int8 tensor-core verify GEMM (wv.cuh) on a load-time fragment-ordered
-// tile-major weight layout, at every T (T-invariant, not bit-identical to the dp4a GEMVs).
-// MK_K2_TB: tokens per batch of resid_wv's last-arrival combine (their partial loads issued together)
+// MK_K2_TB: tokens per batch of resid_wv's last-arrival combine (their partial loads issued together; wv.cuh: the
+// main-pass GEMV phases' int8 tensor-core verify GEMM on the load-time weight layout, T-invariant at every T)
 #ifndef MK_K2_TB
 #define MK_K2_TB 8
 #endif
-#ifndef MK_K6_DEF // MK_K6's default (env overrides)
-#define MK_K6_DEF 6
-#endif
-// MK_K8 (prefill small kernels, exact; env bits, default MK_K8_DEF = 6: bit 1 is unmeasured, opt-in): 1 pk_ab on a
-// second stream next to
-// gemm_dn_in, 2 pk_norm_quant keeps x in registers (one read), 4 pk_dn_prep_t: MK_K8_NT tokens per block, conv taps read once
-#ifndef MK_K8_DEF
-#define MK_K8_DEF 6
-#endif
-#ifndef MK_K8_NT
-#define MK_K8_NT 4
+// MK_PROFILE=1 (measurement builds, with env MK_PROFILE): the lm_head / mtp_lm_head sub-stamps that MK_PROF_DUMP prints
+#ifndef MK_PROFILE
+#define MK_PROFILE 0
 #endif
 // MK_ATT_I8 1: build the int8 Q.K^T decode attention (experimental, in development: the env MK_ATT_I8=1 then selects it at
 // run time; not bit-identical to the default fp16 Q). 0: not compiled (the default; it adds ~5 GiB and ~5 minutes to ptxas)
 #ifndef MK_ATT_I8
 #define MK_ATT_I8 0
 #endif
-// MK_W48X 1 (default): decode attention on low-bit MK_KV slots with cheap K / V copies and expansion (attn_core_q8m, attn_core_w48m:
-// same staged bytes, same partials). 0: the old path. Compile-time: a run-time bit shifts ptxas's register allocation.
-#ifndef MK_W48X
-#define MK_W48X 1
-#endif
-// MK_W48X_Q8 1 (with MK_W48X 1): all-q8 slots run those MIX kernels too (no q8 instances in the build). 0: their own kernels
-#ifndef MK_W48X_Q8
-#define MK_W48X_Q8 0
-#endif
 // MK_L2_TUNE 1: the L2 prefetch budgets (L2Tune below) are read from the environment (MK_L2_*, docs/EXPERIMENTAL.md), to
 // tune them on a GPU with another L2 size. 0: the constants, none of this code (the default)
 #ifndef MK_L2_TUNE
 #define MK_L2_TUNE 0
-#endif
-// Wave 6 (exact, measured as one build against 1ecb507; -D...=0 gives back 1ecb507's code for each). Defined here, before any use:
-// MK_FORMAL_SYNC is tested in qwen38_mk.cu ahead of its local #ifndef, so a flag-less build needs these to be set first.
-#ifndef MK_Q32N
-#define MK_Q32N 1 // resid K2 combine: a batch's q32_store chains interleaved
-#endif
-#ifndef MK_FORMAL_SYNC
-#define MK_FORMAL_SYNC 1 // correct6's PTX-model fences / __syncwarp (lm_head ticket, softmax, resid last arrival)
-#endif
-#ifndef MK_FFNA
-#define MK_FFNA 7 // wv phase-top dealing table, ssq loads first, meta-first fill (bit 8, the proj wrappers' dealing: off)
-#endif
-#ifndef MK_WVREMAT
-#define MK_WVREMAT 1 // dn_proj_wv / attn_proj_wv rebuild their loop state after each tile call (needs MK_FFNA's table)
-#endif
-#ifndef MK_W48Z
-#define MK_W48Z 1 // attn_core_w48m: dead acc[2] tile re-zeroed, next k-step's Q loads first
-#endif
-#ifndef MK_K6X
-#define MK_K6X 1 // preset D T8: K6 expansion on the P V warps
-#endif
-#ifndef MK_LMH8
-#define MK_LMH8 1 // lm_head<8>: pen drafts staged in shared memory, loaded per row pair
-#endif
-#ifndef MK_SILUPAD
-#define MK_SILUPAD 1 // ffn_gu_wv at T < 8: padding columns feed silu 1 (fast division path), results unchanged
 #endif
 // Not compile-time switches (the served behaviour is built in): a -D for one of these names stops the build.
 #if defined(MK_WV)
@@ -165,6 +121,38 @@ extern char ** environ; // (state files: the MK_* settings in the key)
 #error "MK_WV_FMK is built in (its served value): drop -DMK_WV_FMK"
 #elif defined(MK_WV_OUT)
 #error "MK_WV_OUT is built in (its served value): drop -DMK_WV_OUT"
+#elif defined(MK_W48X)
+#error "MK_W48X is built in (its served value): drop -DMK_W48X"
+#elif defined(MK_W48X_Q8)
+#error "MK_W48X_Q8 is built in (its served value): drop -DMK_W48X_Q8"
+#elif defined(MK_W48Z)
+#error "MK_W48Z is built in (its served value): drop -DMK_W48Z"
+#elif defined(MK_K6X)
+#error "MK_K6X is built in (its served value): drop -DMK_K6X"
+#elif defined(MK_LMH8)
+#error "MK_LMH8 is built in (its served value): drop -DMK_LMH8"
+#elif defined(MK_Q32N)
+#error "MK_Q32N is built in (its served value): drop -DMK_Q32N"
+#elif defined(MK_FORMAL_SYNC)
+#error "MK_FORMAL_SYNC is built in (its served value): drop -DMK_FORMAL_SYNC"
+#elif defined(MK_FFNA)
+#error "MK_FFNA is built in (its served value): drop -DMK_FFNA"
+#elif defined(MK_WVREMAT)
+#error "MK_WVREMAT is built in (its served value): drop -DMK_WVREMAT"
+#elif defined(MK_SILUPAD)
+#error "MK_SILUPAD is built in (its served value): drop -DMK_SILUPAD"
+#elif defined(MK_K6_DEF)
+#error "MK_K6_DEF is built in (its served value): drop -DMK_K6_DEF"
+#elif defined(MK_K8_DEF)
+#error "MK_K8_DEF is built in (its served value): drop -DMK_K8_DEF"
+#elif defined(MK_K8_NT)
+#error "MK_K8_NT is built in (its served value): drop -DMK_K8_NT"
+#elif defined(MK_PF_FRAG_G)
+#error "MK_PF_FRAG_G is built in (its served value): drop -DMK_PF_FRAG_G"
+#elif defined(MK_PF_NS_IQ4)
+#error "MK_PF_NS_IQ4 is built in (its served value): drop -DMK_PF_NS_IQ4"
+#elif defined(A9_RS) || defined(A9_CP) || defined(A9_EX) || defined(A9_MX)
+#error "A9_RS, A9_CP, A9_EX and A9_MX are built in (their served values): drop the -D"
 #endif
 
 // A failed CUDA call prints its message and throws MKCudaError (the C API returns -1 with the message and resets
@@ -216,8 +204,8 @@ constexpr int NH = 24, NKV = 4, HD = 256;
 constexpr int NKH = 16, NVH = 48, HK = 128;
 constexpr int QKV = 10240, VD = 6144, QG = 12288, KVD = 1024;
 // MAXT: the most tokens of one verify pass (1 + up to 7 drafts). The dp4a ffn_down cannot hold T >= 6 rows, so every
-// main-layer ffn_down runs on wv (its Q6_K / Q3_K / IQ3_S too, tile-major), the conv ring has 16 slots, and the
-// attention cores run two head-group passes at T >= 6 (48 query rows do not fit).
+// main-layer ffn_down runs on wv (Q6_K FM, Q3_K / IQ3_S tile-major), the rings below have 2 MAXD slots, and T >= 6
+// runs the 48-row decode attention (attn_core_w48: all 6 T query rows of a kv head in one pass).
 constexpr int MAXT = 8;
 #ifndef MK_MAXD
 #define MK_MAXD 8 // 16: the deep build (T 9 .. 16 run as one 16-row pass, main_forward_d)
@@ -300,7 +288,7 @@ constexpr int SM_ATTN_KV = (4 * ATP * (256 + 8) * 2 > 2 * ATP * (256 + 8) * 2 + 
 constexpr int SM_ATTN = 32 * (256 + 8) * 2 + SM_ATTN_KV + 32 * ATP * 4 + 32 * (ATP + 8) * 2 + 96 * 4; // Q, K/V, S, P, stats
 // attn_core_q8 (decode attention, all-q8 slots): q8 K / V ring stages, double-buffered S and P
 constexpr int AQ_NSV = 4;             // V(t) is issued in interval t - 1 and read in t + 2
-constexpr int AQ_NSKM = 4;            // K stages (all-q8 and MIX forms): K(t) is issued in interval t - 3 (MK_W48X MIX: t - 4), read in t
+constexpr int AQ_NSKM = 4;            // K stages (all-q8 and MIX forms): K(t) is issued in interval t - 3 (MIX: t - 4), read in t
 constexpr int AQ_LDS = ATP + 4;       // S row stride (floats): the softmax quads of 8 rows hit distinct banks; the pad
                                       // columns 32 .. 34 hold the rows' m, l and alpha (the 99 KB budget with AQ_NSKM)
 constexpr int AQ_STG = ATP * KVQ_ROW; // one K or V ring stage
@@ -510,7 +498,6 @@ struct Bufs {
     int kvemu_sink;            // positions < kvemu_sink stay plain q8 (attention sinks; MK_KV_EMU_SPEC "sink=N")
     int kvemu_win;             // > 0: rows are stored q8 and demoted to their mode once older than kvemu_win ("win=N")
 #endif
-    int dattn;   // decode attention of all-q8 slots: 1 attn_core_q8 (default), 0 attn_core_t (MK_DATTN=0)
     int att_i8;  // MK_ATT_I8 (q8 cache): 1 int8 Q.K^T for all-q8 slots in every decode attention kernel (aq_i8_s;
                  // exact across depths / lanes, KLD-gated), 0 off (default; always 0 unless built with -DMK_ATT_I8=1)
     int mtp_win; // MK_MTP_WIN > 0: the MTP block's decode attention sees the last mtp_win positions only (drafts only)
@@ -518,14 +505,8 @@ struct Bufs {
     float * wvpart;  // wv split-K partial sums [WV_S][MAXT][D] (resid_wv)
     __half * xrot;   // AI+ (ait_wv.cuh): per block MAXD rows x FF halves of rotated activations (null without AI+ matrices)
     unsigned * wvcnt; // [2][D / 32] arrivals per 32-row group (out, ffn_down); the last arrival resets it to 0
-    // runtime switches (env, read at init; uniform per launch, outside the inner loops; all bit-exact):
-    int k1;          // K1, MK_K1 (default 1): dn_proj_wv deals the alpha / beta items to the warps without a qkv / z tile
-    int k2;          // K2, MK_K2 (default 1): resid_wv's last-arrival combine issues MK_K2_TB tokens' partial loads together
-    // K6 (MK_K6, bits; attn_proj_wv's dealing, uniform per launch): 2 deal the phase's items across the blocks (item
-    // i -> block i % G) instead of in contiguous runs, 4 split each Q8_0 k / v tile into two 8-row items (attn_kv_rh: EXACT).
-    // (The host refuses bit 1.)
-    int k6;
-    int * err; // mapped host words, set only on failure: [0] no finite main logit / invalid token, [1] MTP catch-up out of range
+    int * err; // mapped host words, set only on failure: [0] no finite main logit (a sampled row: a best logit that is not
+               // finite) / invalid token, [1] MTP catch-up out of range
     Ctl * ctl_eg; // mapped host copy of ctl, written by block 0 at the end of every launch (mk_egress)
 };
 
@@ -713,7 +694,7 @@ struct Out {
 constexpr unsigned long long mk_abi_sig() {
     const unsigned long long v[] = {sizeof(ModelW), sizeof(Bufs), sizeof(PBufs), sizeof(Launch), sizeof(Ctl), sizeof(pf::WMat),
                                     sizeof(pf::Out), NVIEW, MAXT, MAXD, RMAX, NSEQ, MK_SPEC_LOG, MK_TEST_NAN, MK_TEST_SLOTS_FAIL, MK_KV_EMU,
-                                    MK_PF_INFCHK, MK_ATT_I8, MK_L2_TUNE,
+                                    MK_PF_INFCHK, MK_ATT_I8, MK_L2_TUNE, MK_PROFILE,
                                     // MK_TYPES (the host's loader refuses the types the device has no kernels for)
                                     MK_TY_Q4K | MK_TY_Q5K << 1 | MK_TY_Q6K << 2 | MK_TY_Q8_0 << 3 | MK_TY_IQ4XS << 4 |
                                         MK_TY_IQ4NL << 5 | MK_TY_Q3K << 6 | MK_TY_IQ3S << 7 | MK_TY_Q5_1 << 8 | MK_TY_Q2K << 9 |

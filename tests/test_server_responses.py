@@ -16,7 +16,7 @@ import unittest
 import zlib
 from unittest import mock
 
-from test_mk_server import ROOT, _HttpCase, _ScriptEngine, _load_mk_server
+from test_mk_server import ROOT, _FakeVisionLib, _HttpCase, _ScriptEngine, _load_mk_server
 
 UNSLOTH = (ROOT / "tests" / "templates" / "qwen38_unsloth.jinja").read_text(encoding="utf-8")
 ORIGINAL = (ROOT / "tests" / "templates" / "qwen38_original.jinja").read_text(encoding="utf-8")
@@ -82,6 +82,11 @@ class RequestMappingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.mk = _load_mk_server()
+
+    def test_text_parts_are_joined_by_line_breaks_from_the_first_non_empty_one(self) -> None:
+        for texts, want in ((["", "a", "", "b"], "a\n\nb"), (["a", "b"], "a\nb"), (["", ""], ""), (["\n", ""], "\n\n")):
+            body = {"input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": t} for t in texts]}]}
+            self.assertEqual(self.mk.responses_to_chat(body, [], mid_system=False)[0]["messages"][0]["content"], want, texts)
 
     def test_codex_request(self) -> None:
         notes = []
@@ -242,6 +247,23 @@ class RequestMappingTests(unittest.TestCase):
             with self.assertRaises(mk.BadRequest):
                 mk.responses_to_chat({"model": "m", "input": [item, user, item, user]})
 
+    def test_reasoning_budget_charges_a_failing_stream(self) -> None:
+        # a stream whose Adler-32 trailer is bad fails after inflating: it still spends what it inflated, so items that
+        # each inflate to most of the budget and then fail cannot repeat that work without end
+        mk = self.mk
+        with mock.patch.object(mk, "REASONING_MAX_BYTES", 1 << 20):
+            z = zlib.compress(b"\0" * (6 << 17))  # (0.75 of the budget)
+            bad = {"type": "reasoning", "summary": [{"type": "summary_text", "text": "S"}],
+                   "encrypted_content": mk.RESP_REASONING + base64.b64encode(z[:-1] + bytes([z[-1] ^ 1])).decode()}
+            user = {"type": "message", "role": "user", "content": "hi"}
+            chat, _ = mk.responses_to_chat({"model": "m", "input": [bad, user]})
+            self.assertEqual(chat["messages"][0]["reasoning_content"], "S")  # (the summary in its place)
+            with self.assertRaises(mk.BadRequest):
+                mk.responses_to_chat({"model": "m", "input": [bad, user, bad, user]})
+            budget = [1 << 20]
+            self.assertIsNone(mk.reasoning_open(bad["encrypted_content"], budget))
+            self.assertLessEqual(budget[0], (1 << 20) - (6 << 17))
+
     def test_gguf_text_limits(self) -> None:
         mk = self.mk
 
@@ -318,6 +340,57 @@ class ResponsesHttpTests(_HttpCase):
                      "function_call": lambda x: x["arguments"], "custom_tool_call": lambda x: x["input"]}[item["type"]](item)
             self.assertEqual(deltas, whole, item["type"])
         return final
+
+    def test_two_tools_of_one_name_are_a_400_while_another_request_has_the_engine(self) -> None:
+        # (the request is converted before the engine's lock, its names checked with a set: a list scan of 50,000 tools
+        # takes ~60 s)
+        srv, http_ = self.serve_unsloth(_pieces("ok"))
+        tools = [{"type": "function", "name": f"t{i}", "parameters": {}} for i in range(50_000)]
+        tools.append({"type": "namespace", "name": "ns", "tools": [{"type": "function", "name": "t7"}]})
+        with srv.lock:
+            status, _, o = _post(http_.port, "/v1/responses", {"input": "hi", "tools": tools, "stream": False}, timeout=10)
+        self.assertEqual(status, 400, o)
+        self.assertIn("two tools are named 't7'", o["error"]["message"])
+        self.assertEqual((srv.counters()["requests_bad"], srv.counters()["requests_failed"]), (1, 0))
+
+    def test_inflated_reasoning_counts_toward_the_in_flight_budget(self) -> None:
+        # (encrypted_content is inflated before the engine's lock, and on the count route without it: what it inflates to
+        # is charged to MK_MAX_INFLIGHT_MB with the body, so requests waiting for the engine cannot each hold a whole
+        # context's worth of reasoning; the plain template leaves the reasoning out of the prompt)
+        _, http_ = self.serve(_ScriptEngine(_pieces("ok")))
+        mib = 1 << 20
+        budget = http_.httpd.bodies = self.mk.BodyBudget(4 * mib)
+        user = {"type": "message", "role": "user", "content": "hi"}
+        item = {"type": "reasoning", "summary": [], "encrypted_content": self.mk.reasoning_seal("z" * (5 * mib))}
+        body = json.dumps({"input": [user, item, user], "stream": False}).encode()
+
+        def post(path):
+            c = http.client.HTTPConnection("127.0.0.1", http_.port, timeout=20)
+            c.request("POST", path, body, {"Content-Type": "application/json"})
+            r = c.getresponse()
+            out = (r.status, r.getheader("Retry-After"), json.loads(r.read()))
+            c.close()
+            return out
+
+        def settled(n):  # (released in do_POST's finally, after the reply is written)
+            end = time.monotonic() + 5
+            while budget.used != n and time.monotonic() < end:
+                time.sleep(0.01)
+            self.assertEqual(budget.used, n)
+        self.assertTrue(budget.charge(2 * mib))  # (another request's body)
+        for path in ("/v1/responses", "/v1/responses/input_tokens"):
+            status, retry, o = post(path)
+            self.assertEqual((status, retry, o["error"]["type"]), (503, "5", "unavailable_error"), o)
+            self.assertIn("MK_MAX_INFLIGHT_MB", o["error"]["message"])
+            settled(2 * mib)
+        budget.release(2 * mib)
+        # alone, a request gets its reasoning past the budget (it is bounded by REASONING_MAX_BYTES itself)
+        status, _, o = post("/v1/responses")
+        self.assertEqual((status, o["status"]), (200, "completed"), o)
+        settled(0)
+        status, _, o = post("/v1/responses/input_tokens")
+        self.assertEqual((status, o["object"]), (200, "response.input_tokens"), o)
+        settled(0)
 
     def test_non_streamed_response(self) -> None:
         srv, http_ = self.serve_unsloth(_pieces(self.REPLY))
@@ -411,6 +484,22 @@ class ResponsesHttpTests(_HttpCase):
         self.assertEqual([(x["type"], x["status"]) for x in final["output"]],
                          [("reasoning", "completed"), ("message", "completed"), ("function_call", "incomplete")])
 
+    def test_a_complete_call_with_a_started_call_left_open_is_incomplete(self) -> None:
+        """a complete call, then one started and left open (the end of generation inside it): incomplete with
+        max_output_tokens, as a cut by max_output_tokens, streamed and not; the complete call is still returned"""
+        srv, http_ = self.serve_unsloth(_pieces(self.REPLY + "\n" + self.WRITE[:40]))
+        body = _codex(CODEX_INPUT)
+        _, _, ev = _post(http_.port, "/v1/responses", body)
+        final = self.check_stream(ev)
+        self.assertEqual((ev[-1][0], final["status"], final["incomplete_details"]),
+                         ("response.incomplete", "incomplete", {"reason": "max_output_tokens"}))
+        self.assertEqual([(x["type"], x["status"]) for x in final["output"]],
+                         [("reasoning", "completed"), ("message", "completed"), ("function_call", "completed"),
+                          ("function_call", "incomplete")])
+        _, _, o = _post(http_.port, "/v1/responses", {**body, "stream": False})
+        self.assertEqual((o["status"], o["incomplete_details"], [x["type"] for x in o["output"]]),
+                         ("incomplete", {"reason": "max_output_tokens"}, ["reasoning", "message", "function_call"]))
+
     def test_errors(self) -> None:
         srv, http_ = self.serve_unsloth(["ok"])
         for body in ({"input": "x", "previous_response_id": "resp_1"}, {"input": "x", "tool_choice": "required"},
@@ -460,6 +549,25 @@ class ResponsesHttpTests(_HttpCase):
         names = [n for n, _ in ev]
         first = names.index("response.output_item.added")
         self.assertGreaterEqual(names[:first].count("response.in_progress"), 3, names[:first])
+        self.assertEqual(set(names[1:first]), {"response.in_progress"})
+
+    def test_a_long_image_encode_sends_in_progress_events(self) -> None:
+        class SlowEncode(_FakeVisionLib):  # (1.2 s of CPU encoding before the prefill; the prefill itself is instant)
+            def mkv_image_encode(self, ctx, h):
+                time.sleep(1.2)
+                return super().mkv_image_encode(ctx, h)
+        srv, http_ = self.serve_unsloth(_pieces(self.REPLY))
+        v = object.__new__(self.mk.Vision)
+        v.L, v.ctx, v.cache, v.cache_max = SlowEncode(), 1, {}, 8
+        srv.vision, srv.vis_start, srv.vis_end, srv.img_pad = v, 1001, 1002, 1003
+        img = "data:image/png;base64," + base64.b64encode(b"png").decode()
+        items = CODEX_INPUT + [{"type": "message", "role": "user", "content": [{"type": "input_image", "image_url": img}]}]
+        with mock.patch.object(self.mk, "RESP_KEEPALIVE_S", 0.3):
+            _, _, ev = _post(http_.port, "/v1/responses", _codex(items))
+        self.check_stream(ev)
+        names = [n for n, _ in ev]
+        first = names.index("response.output_item.added")
+        self.assertGreaterEqual(names[:first].count("response.in_progress"), 3, names[:first])  # (at 0, ~0.5, ~1 s)
         self.assertEqual(set(names[1:first]), {"response.in_progress"})
 
     def test_input_tokens(self) -> None:
@@ -585,9 +693,10 @@ class OpenAISdkTests(_HttpCase):
             {"type": "function_call_output", "call_id": final.output[3].call_id, "output": "ok"}]})
         self.assertEqual(nxt.status, "completed")
         self.assertGreater(nxt.usage.input_tokens_details.cached_tokens, 0)
-        tc = client.responses.input_tokens.count(model="m", input="hi") if hasattr(client.responses, "input_tokens") else None
-        if tc is not None:
-            self.assertEqual(tc.input_tokens, len(srv.render({"messages": [{"role": "user", "content": "hi"}]})[0]))
+        if not hasattr(client.responses, "input_tokens"):  # (a visible skip: MK_TESTS_NO_SKIP fails it)
+            self.skipTest(f"openai {openai.__version__} has no responses.input_tokens")
+        tc = client.responses.input_tokens.count(model="m", input="hi")
+        self.assertEqual(tc.input_tokens, len(srv.render({"messages": [{"role": "user", "content": "hi"}]})[0]))
 
 
 if __name__ == "__main__":

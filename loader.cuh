@@ -5,9 +5,10 @@
 // (<condition_variable>, <memory>, <mutex>: included by mk_shared.cuh at file scope; this header sits inside namespace mk)
 
 // A persistent thread pool for parallel_rows: the loader calls it ~1000 times, too often to spawn
-// hardware_concurrency() threads per call. One job at a time; a call while the pool is busy (another thread's job, or a
-// call from inside a job) spawns threads of its own. Rows go out in chunks from a shared counter (every
-// row's work is independent; nothing depends on which thread runs it). MK_LOAD_POOL=0: spawn per call.
+// hardware_concurrency() threads per call. One job at a time; a call while another thread's job runs spawns threads of
+// its own. No job calls parallel_rows: the calling thread runs rows too, and a try_lock of the job mutex it holds is
+// undefined (std::mutex). Rows go out in chunks from a shared counter (every
+// row's work is independent; nothing depends on which thread runs it).
 class RowPool {
   public:
     static RowPool & get() {
@@ -52,8 +53,7 @@ class RowPool {
 
   private:
     RowPool() {
-        const char * e = getenv("MK_LOAD_POOL");
-        nth_ = e && atoi(e) == 0 ? 0 : (int) std::max(1u, std::thread::hardware_concurrency()) - 1;
+        nth_ = (int) std::max(1u, std::thread::hardware_concurrency()) - 1;
         try {
             for (int i = 0; i < nth_; i++) th_.emplace_back([this] { loop(); });
         } catch (...) { // (no more threads: the pool is the ones that started)
@@ -196,16 +196,14 @@ class Prefetch {
         }
         done_.reset(new std::atomic<uint8_t>[pc_.size() + 1]);
         for (size_t i = 0; i <= pc_.size(); i++) done_[i] = 0;
-        for (int i = 0; i < nth; i++) th_.emplace_back([this] { run(); });
-    }
-    ~Prefetch() {
-        {
-            std::lock_guard<std::mutex> l(mu_);
-            stop_ = true;
+        try {
+            for (int i = 0; i < nth; i++) th_.emplace_back([this] { run(); });
+        } catch (const std::exception & e) { // (no destructor runs for a half-built object: the started threads stop here)
+            stop_threads();
+            throw std::runtime_error("cannot start " + std::to_string(nth) + " read-ahead threads (MK_LOAD_IO; 0: none): " + e.what());
         }
-        cv_.notify_all();
-        for (auto & t : th_) t.join();
     }
+    ~Prefetch() { stop_threads(); }
     // returns once every byte of t has been read (touched) at least once
     void need(const gguf::Tensor & t) {
         const auto it = ix_.find(t.data);
@@ -248,6 +246,14 @@ class Prefetch {
     std::mutex mu_;
     std::condition_variable cv_, cvd_;
     std::vector<std::thread> th_;
+    void stop_threads() {
+        {
+            std::lock_guard<std::mutex> l(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (auto & t : th_) t.join();
+    }
     void run() {
         for (;;) {
             size_t i;
@@ -289,12 +295,12 @@ struct HBuf {
     size_t size() const { return n; }
 };
 
-// Weight uploads on a worker thread (MK_LOAD_ASYNC=0: synchronous cudaMemcpy in the caller). The worker
-// copies each piece on its own non-blocking stream and synchronises it, so a source buffer is free again once its
+// Weight uploads on a worker thread, from start to finish (or halt). The worker copies each piece on its own
+// non-blocking stream and synchronises it, so a source buffer is free again once its
 // sequence number is done(); meanwhile the loader prepares the next tensors in its other host buffer set. A failed copy
 // is raised in the caller's thread at the next put / wait / finish.
 struct Uploader {
-    bool async = false;
+    bool async = false; // (the worker runs)
     cudaStream_t st = nullptr;
     std::thread th;
     std::mutex mu;
@@ -316,44 +322,35 @@ struct Uploader {
     double busy_s = 0; // time spent in the copies (worker or caller)
     size_t bytes = 0;
     double wd_s = 0; // watchdog (MK_WATCHDOG): a wait that sees no copy finish for wd_s seconds ends the process (0: off)
-    void start(bool want_async) {
-        if (!want_async) return;
+    // dev: the engine's device (the worker selects it: a new thread's current device is 0, and a kernel launch into a
+    // stream of another device fails)
+    void start(int dev) {
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        try {
+            th = std::thread([this, dev] { run(dev); });
+        } catch (const std::exception & e) { // (async stays false: halt() has no thread to join)
+            cudaStreamDestroy(st);
+            st = nullptr;
+            throw std::runtime_error(std::string("cannot start the weight upload thread: ") + e.what());
+        }
         async = true;
-        th = std::thread([this] { run(); });
     }
     void raise() {
         if (err != cudaSuccess) mk_cuda_fail(err, "weight upload (cudaMemcpyAsync)", __FILE__, __LINE__);
     }
     uint64_t put(void * dst, const void * src, size_t n) {
         if (!n) return 0;
-        if (!async) {
-            const auto t0 = lclk::now();
-            CK(cudaMemcpy(dst, src, n, cudaMemcpyHostToDevice));
-            busy_s += lsec(t0);
-            bytes += n;
-            return 0;
-        }
+        if (!async) throw std::runtime_error("weight upload with no upload thread (before start or after finish)");
         std::lock_guard<std::mutex> l(mu);
         raise();
         q.push_back({dst, src, n});
         cv.notify_one();
         return ++queued;
     }
-    // two copies and a kernel launch after them on the worker's stream (the device wv re-layout); synchronous mode: the same
-    // on stream 0, then a device sync
+    // two copies and a kernel launch after them on the worker's stream (the device wv re-layout)
     uint64_t put2(void * dst, const void * src, size_t n, void * dst2, const void * src2, size_t n2,
                   std::function<cudaError_t(cudaStream_t)> post) {
-        if (!async) {
-            const auto t0 = lclk::now();
-            CK(cudaMemcpy(dst, src, n, cudaMemcpyHostToDevice));
-            if (n2) CK(cudaMemcpy(dst2, src2, n2, cudaMemcpyHostToDevice));
-            CK(post(0));
-            CK(cudaStreamSynchronize(0));
-            busy_s += lsec(t0);
-            bytes += n + n2;
-            return 0;
-        }
+        if (!async) throw std::runtime_error("weight upload with no upload thread (before start or after finish)");
         std::lock_guard<std::mutex> l(mu);
         raise();
         Job j{dst, src, n};
@@ -424,7 +421,11 @@ struct Uploader {
         st = nullptr;
     }
     ~Uploader() { halt(); }
-    void run() {
+    void run(int dev) {
+        if (const cudaError_t e = cudaSetDevice(dev); e != cudaSuccess) { // (raised in the caller's thread, as a failed copy)
+            std::lock_guard<std::mutex> l(mu);
+            err = e;
+        }
         for (;;) {
             Job j;
             {

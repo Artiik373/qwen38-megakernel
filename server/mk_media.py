@@ -5,7 +5,6 @@ import ctypes
 import hashlib
 import os
 import re
-import shutil
 import struct
 import subprocess
 import tempfile
@@ -13,24 +12,33 @@ import threading
 import zlib
 
 import mk_limits
-from mk_errors import BadRequest
-from mk_limits import VIDEO_DECODE_S, VIDEO_TS_MS
+from mk_errors import BadRequest, ClientGone
+from mk_limits import VIDEO_DECODE_S
 
 
 class Vision:
     """ctypes binding of vision/mk_vision.h (libqwen38vision.so): the CPU image encoder (llama.cpp's libmtmd), plus a
     cache of decoded / encoded images by content hash, so a conversation re-sending its images encodes each once.
     A request pins its images (image() .. release()): the cache never frees an image a request still holds, so it can
-    hold more than --image-cache images while a request runs."""
+    hold more than --image-cache images, or --image-cache-mb of them, while a request runs."""
 
     class Image:
-        def __init__(self, vision, handle, key):
+        def __init__(self, vision, handle, key, frames=1):
             self.v, self.h, self.key = vision, handle, key
             nx, ny = ctypes.c_int(), ctypes.c_int()
             self.n = vision.L.mkv_image_grid(handle, ctypes.byref(nx), ctypes.byref(ny))
             self.nx, self.ny = nx.value, ny.value
+            self.frames = frames  # (2: a video's frame pair)
             self.encode_s = None
             self.pins = 0  # requests holding it (Vision.image / Vision.release)
+
+        def held(self):
+            """the host memory it holds, as the cache budgets count it: its rows once encoded (n x n_embd fp32), else its
+            resized frames (32 x 32 RGB8 pixels a token, each frame: the cpu backend frees them at the encode; the mtmd
+            backend keeps them, as fp32, beside the rows)"""
+            rows = self.n * self.v.n_embd * 4 if self.encode_s is not None else 0
+            px = self.n * 32 * 32 * 3 * self.frames
+            return rows + px * 4 if self.v.backend == "libmtmd" else rows or px
 
         def rows(self):
             """address of the [n][n_embd] fp32 rows, encoding on the first call"""
@@ -39,7 +47,7 @@ class Vision:
                 raise RuntimeError("image encode: the image was freed")
             if self.encode_s is None:
                 if L.mkv_image_encode(self.v.ctx, self.h) != 0:
-                    raise RuntimeError(f"image encode: {L.mkv_last_error().decode()}")
+                    raise RuntimeError(f"image encode: {L.mkv_last_error().decode(errors='replace')}")
                 self.encode_s = L.mkv_image_encode_ms(self.h) / 1e3
             return L.mkv_image_rows(self.h)
 
@@ -49,8 +57,8 @@ class Vision:
                 self.h = None
 
     class Video:
-        """a decoded video in llama.cpp's layout: parts [str | Image], each Image one frame or a frame pair (Qwen-VL's
-        temporal patch of 2: one grid of tokens); owned by Vision.videos (its images are pinned like images)"""
+        """a decoded video in Qwen3-VL's layout (video_parts): parts [str | Image], each Image one frame or a frame pair
+        (Qwen-VL's temporal patch of 2: one grid of tokens); owned by Vision.videos (its images are pinned like images)"""
 
         def __init__(self, key, parts, n_frames):
             self.key, self.parts, self.n_frames = key, parts, n_frames
@@ -68,8 +76,10 @@ class Vision:
     frames_ok = False  # the library has video frames (mkv_frames_load)
     videos = None      # key -> Video, least recently used first (__init__)
     video_cache_max = 0
+    cache_bytes = video_cache_bytes = 0  # --image-cache-mb / --video-cache-mb in bytes (0: no limit but the counts)
 
-    def __init__(self, lib, mmproj, model, threads=0, min_tokens=0, max_tokens=0, cache=8, backend="auto", video_cache=2):
+    def __init__(self, lib, mmproj, model, threads=0, min_tokens=0, max_tokens=0, cache=8, backend="auto", video_cache=2,
+                 cache_mb=2048, video_cache_mb=5120):
         L = self.L = ctypes.CDLL(lib)
         vp, cp = ctypes.c_void_p, ctypes.c_char_p
         for name, res, args in (
@@ -91,7 +101,7 @@ class Vision:
         p.n_threads, p.min_tokens, p.max_tokens, p.backend = threads, min_tokens, max_tokens, Vision.BACKENDS[backend]
         self.ctx = L.mkv_new(mmproj.encode(), model.encode(), p)
         if not self.ctx:
-            raise RuntimeError(f"vision: {L.mkv_last_error().decode()}")
+            raise RuntimeError(f"vision: {L.mkv_last_error().decode(errors='replace')}")
         self.n_embd = L.mkv_n_embd(self.ctx)
         self.n_threads = L.mkv_n_threads(self.ctx)
         self.backend = {1: "libmtmd", 2: "vit_cpu"}.get(L.mkv_backend(self.ctx), "?")
@@ -99,6 +109,7 @@ class Vision:
         self.cache_max = max(1, cache)
         self.videos = {}  # key -> Video, least recently used first
         self.video_cache_max = max(0, video_cache)
+        self.cache_bytes, self.video_cache_bytes = max(0, cache_mb) << 20, max(0, video_cache_mb) << 20
 
     def image(self, data):
         """the Image of these file bytes (decoded and preprocessed; encoded lazily by rows()), pinned: the caller
@@ -108,16 +119,19 @@ class Vision:
         if im is None:
             h = self.L.mkv_image_load(self.ctx, data, len(data))
             if not h:
-                raise BadRequest(f"image: {self.L.mkv_last_error().decode()}")
+                raise BadRequest(f"image: {self.L.mkv_last_error().decode(errors='replace')}")
             im = Vision.Image(self, h, key)
         self.cache[key] = im
         im.pins += 1
         return im
 
-    def video(self, data, decoder, fps, max_tokens, max_frames):
+    def video(self, data, decoder, fps, max_tokens, max_frames, gone=None, room=None):
         """the Video of these file bytes (decoded by decoder (VideoDecoder) at fps, frames resized to at most max_tokens
         tokens (0: the image limit); its images are preprocessed, encoded lazily by rows()), pinned like image(). A
-        video of more than max_frames frames is refused (BadRequest) while it decodes."""
+        video of more than max_frames frames is refused (BadRequest) while it decodes; gone (() -> bool: the client
+        left) is asked after every frame pair, and stops the decode with ClientGone; room (n -> None) is called after
+        every frame pair with the image tokens of the pairs so far, and an exception from it (ContextOverflow: the
+        prompt cannot fit) stops the decode too. A decode that stops is not cached."""
         key = f"{hashlib.sha256(data).hexdigest()}/{fps!r}/{max_tokens}"
         v = self.videos.pop(key, None)
         if v is not None and v.n_frames > max_frames:
@@ -125,9 +139,10 @@ class Vision:
             raise BadRequest(f"video of {v.n_frames} frames at {fps:g} fps: over the {max_frames} frames left for this "
                              f"request (MK_MAX_VIDEO_FRAMES {mk_limits.MAX_VIDEO_FRAMES})")
         if v is None:
-            parts, n = [], 0
+            parts, n, tokens = [], 0, 0
+            frames = decoder.frames(data, fps, max_frames)
             try:
-                for kind, x in video_parts(decoder.frames(data, fps, max_frames), fps):
+                for kind, x in video_parts(frames, fps):
                     if kind == "text":
                         parts.append(x)
                         continue
@@ -135,13 +150,21 @@ class Vision:
                     n += 2 if b else 1
                     hd = self.L.mkv_frames_load(self.ctx, a, b[2] if b else None, w, h, max_tokens)
                     if not hd:
-                        raise BadRequest(f"video frame: {self.L.mkv_last_error().decode()}")
-                    parts.append(Vision.Image(self, hd, f"{key}/{len(parts)}"))
+                        raise BadRequest(f"video frame: {self.L.mkv_last_error().decode(errors='replace')}")
+                    parts.append(Vision.Image(self, hd, f"{key}/{len(parts)}", 2 if b else 1))
+                    tokens += parts[-1].n
+                    if gone is not None and gone():
+                        raise ClientGone()
+                    if room is not None:
+                        room(tokens)
             except BaseException:
                 for im in parts:
                     if not isinstance(im, str):
                         im.free()
                 raise
+            finally:
+                if hasattr(frames, "close"):  # (ffmpeg stopped now, also when the decode stops early)
+                    frames.close()
             v = Vision.Video(key, parts, n)
         self.videos[key] = v
         for im in v.images:
@@ -150,15 +173,26 @@ class Vision:
 
     def release(self, images):
         """unpins the images of a request (image() / video() once per pin), then frees the least recently used unpinned
-        images beyond --image-cache and videos beyond --video-cache"""
+        images while the cache holds more than --image-cache of them or more than --image-cache-mb (Image.held; the
+        pinned ones count too), and the videos likewise (--video-cache, --video-cache-mb)"""
         for im in images:
             im.pins -= 1
-        extra = len(self.cache) - self.cache_max
-        for key in [k for k, im in self.cache.items() if im.pins <= 0][:max(extra, 0)]:
-            self.cache.pop(key).free()
-        extra = len(self.videos or ()) - self.video_cache_max
-        for key in [k for k, v in (self.videos or {}).items() if all(im.pins <= 0 for im in v.images)][:max(extra, 0)]:
-            self.videos.pop(key).free()
+        Vision.trim(self.cache, self.cache_max, self.cache_bytes, lambda im: im.pins <= 0, Vision.Image.held)
+        Vision.trim(self.videos or {}, self.video_cache_max, self.video_cache_bytes,
+                    lambda v: all(im.pins <= 0 for im in v.images), lambda v: sum(im.held() for im in v.images))
+
+    @staticmethod
+    def trim(entries, most, budget, idle, held):
+        """frees idle entries of entries (key -> entry, least recently used first), the oldest first, while there are
+        more than most or, with a budget (bytes; 0: none), they hold more than it in all (held(entry))"""
+        extra = len(entries) - most
+        over = sum(held(e) for e in entries.values()) - budget if budget else 0
+        for key in [k for k, e in entries.items() if idle(e)]:
+            if extra <= 0 and over <= 0:
+                break
+            e = entries.pop(key)
+            extra, over = extra - 1, over - (held(e) if budget else 0)
+            e.free()
 
     def warm_up(self):
         """one encode of a 64 x 64 grey PNG (not cached): the first encode after the engine's load pays ~0.5 s once
@@ -172,7 +206,10 @@ class Vision:
                + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
         hd = self.L.mkv_image_load(self.ctx, png, len(png))
         if not hd or self.L.mkv_image_encode(self.ctx, hd) != 0:
-            raise RuntimeError(f"vision warm-up: {self.L.mkv_last_error().decode()}")
+            err = self.L.mkv_last_error().decode(errors="replace")
+            if hd:
+                self.L.mkv_image_free(hd)
+            raise RuntimeError(f"vision warm-up: {err}")
         self.L.mkv_image_free(hd)
 
 
@@ -224,48 +261,35 @@ def video_bytes(part):
     return VideoBytes(data)
 
 
-def f32(x):
-    """x rounded to float32 (llama.cpp computes the video timestamps in float)"""
-    return struct.unpack("f", struct.pack("f", x))[0]
-
-
-def video_timestamp(k, fps, nxt):
-    """mtmd-helper's timestamp text after frame k (0-based) at fps (float32) given the next threshold nxt (ms):
-    (text or None, the next threshold); float32 arithmetic as there"""
-    elapsed = f32(f32(f32(k) / fps) * 1000.0)
-    if elapsed < nxt:
-        return None, nxt
-    s = f32(elapsed / 1000.0)
-    minutes = int(f32(s / 60.0))
-    sec = f32(s - f32(minutes * 60.0))
-    return f"[{minutes}m{sec:.2f}s]", f32(nxt + VIDEO_TS_MS)
+def video_timestamp(k0, k1, fps):
+    """the text before a frame pair (frames k0 and k1 at k / fps; a lone frame: k1 = k0): its time, the mean of the two
+    frames' (Qwen3VLProcessor._calculate_timestamps, llama.cpp's mtmd-helper since #31619)"""
+    return f"<{(k0 / fps + k1 / fps) / 2:.1f} seconds>"
 
 
 def video_parts(frames, fps):
-    """a video's parts as llama.cpp lays them out: ("text", "Video:"), then each frame with a timestamp text
-    ("[0m5.00s]") after every frame that reaches the next 5 s mark (frame 0 included); consecutive frames of one size
-    (no text between) merge in pairs ("frames", (a, b)), a run's odd last frame stays alone ("frames", (a, None)).
-    frames: (width, height, rgb bytes) in order; fps: the sampling rate (float32 in the timestamps)."""
-    fps = f32(fps)
-    yield "text", "Video:"
-    nxt, pend = 0.0, None
+    """a video's parts in Qwen3-VL's layout (Hugging Face's Qwen3VLProcessor; llama.cpp's mtmd for qwen3vl_merger since
+    #31619): consecutive frames in pairs, each pair ("frames", (a, b)) one grid of tokens after its time as a text
+    ("text", "<0.2 seconds>"); an odd last frame, or one whose neighbour has another size, alone ("frames", (a, None))
+    after its own time (as the processor's pair of the frame and its copy). No text around the whole video.
+    frames: (width, height, rgb bytes) in order, frame k at k / fps seconds."""
+    pend = None
     for k, fr in enumerate(frames):
-        if pend is not None and pend[:2] != fr[:2]:  # (frames of different sizes do not merge)
-            yield "frames", (pend, None)
-            pend = None
         if pend is None:
-            pend = fr
-        else:
-            yield "frames", (pend, fr)
+            pend = (k, fr)
+            continue
+        k0, a = pend
+        if a[:2] == fr[:2]:
+            yield "text", video_timestamp(k0, k, fps)
+            yield "frames", (a, fr)
             pend = None
-        ts, nxt = video_timestamp(k, fps, nxt)
-        if ts:
-            if pend is not None:
-                yield "frames", (pend, None)
-                pend = None
-            yield "text", ts
+        else:  # (frames of different sizes do not merge)
+            yield "text", video_timestamp(k0, k0, fps)
+            yield "frames", (a, None)
+            pend = (k, fr)
     if pend is not None:
-        yield "frames", (pend, None)
+        yield "text", video_timestamp(pend[0], pend[0], fps)
+        yield "frames", (pend[1], None)
 
 
 class FrameTooLarge(ValueError):
@@ -311,21 +335,38 @@ def read_ppm(f, max_pixels=None):
 
 def find_ffmpeg(explicit=None):
     """the ffmpeg executable for video input: explicit (--ffmpeg) or MK_FFMPEG (a file, or a directory with it), else
-    ffmpeg on PATH, else the imageio-ffmpeg package's bundled binary (pip install imageio-ffmpeg); None: none found"""
+    ffmpeg (Windows: ffmpeg.exe) in an absolute PATH directory, else the imageio-ffmpeg package's bundled binary (pip
+    install imageio-ffmpeg); None: none found. (Not shutil.which: on Windows it tries the current directory first and
+    any PATHEXT extension, so an ffmpeg.bat in the folder the server starts from would run; an empty or relative PATH
+    entry is the current directory on Linux too.)"""
     exe = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
     p = explicit or os.environ.get("MK_FFMPEG")
     if p:
         p = os.path.join(p, exe) if os.path.isdir(p) else p
         return p if os.path.isfile(p) else None
-    p = shutil.which("ffmpeg")
-    if p:
-        return p
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        d = d.strip('"') if os.name == "nt" else d
+        if os.path.isabs(d) and (os.name != "nt" or os.path.splitdrive(d)[0]):  # (Windows: "\x" is on the current drive)
+            p = os.path.join(d, exe)
+            if os.path.isfile(p) and os.access(p, os.X_OK):
+                return p
     try:
         import imageio_ffmpeg  # optional
         p = imageio_ffmpeg.get_ffmpeg_exe()
         return p if p and os.path.isfile(p) else None
     except Exception:  # (not installed, or no binary for this platform)
         return None
+
+
+def video_codecs(s):
+    """the decoder list of --video-codecs / MK_VIDEO_CODECS: ffmpeg decoder names (`ffmpeg -decoders`), comma-separated,
+    spaces around them dropped; ValueError for none, or a name that is no ffmpeg decoder's (they are lower case)"""
+    names = [c.strip() for c in s.split(",") if c.strip()]
+    bad = [c for c in names if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", c)]
+    if bad or not names:
+        raise ValueError(f"not an ffmpeg decoder name: {bad[0][:40]!r} (`ffmpeg -decoders` lists them)" if bad else
+                         "expected ffmpeg decoder names, comma-separated")
+    return ",".join(names)
 
 
 class VideoDecoder:
@@ -340,9 +381,19 @@ class VideoDecoder:
     # that read nothing but the file (mov's external tracks, enable_drefs, are off by default). Not DASH / HLS /
     # concat: a manifest or playlist opens other files and URLs (ffmpeg 6's dash outside -protocol_whitelist too)
     FORMATS = "mov,mp4,matroska,webm,avi,mpegts,mpeg,ogg,flv,gif"
+    # the decoders ffmpeg may open for the file (-codec_whitelist, an input option: it binds every decoder opened for
+    # it, those its probing of the audio and subtitle streams would open too; audio is not decoded): what phones,
+    # browsers, screen recorders and GIFs give. A decoder parses the client's bytes in a process with the server's
+    # rights, and ffmpeg has ~300 for video, most of them for rare formats, where many of its memory-safety bugs have
+    # been found; so the rest are refused (--video-codecs / MK_VIDEO_CODECS replace the list:
+    # docs/SERVER.md#video-decoders). ffmpeg checks the decoder it picks, by its own name: AV1 decodes with libdav1d or
+    # libaom-av1, whichever the build has (not its native av1: that one decodes only with a hardware accelerator, which
+    # the server does not ask for, so it would be parsing code for nothing)
+    CODECS = "h264,hevc,vp8,vp9,libdav1d,libaom-av1,mpeg4,mpeg1video,mpeg2video,mjpeg,gif,theora"
 
-    def __init__(self, exe):
+    def __init__(self, exe, codecs=None):
         self.exe = exe
+        self.codecs = codecs or self.CODECS
         self.version = ""
 
     def check(self, timeout=20):
@@ -368,14 +419,14 @@ class VideoDecoder:
             with open(path, "wb") as f:
                 f.write(data)
             cmd = [self.exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file",
-                   "-format_whitelist", self.FORMATS,
+                   "-format_whitelist", self.FORMATS, "-codec_whitelist", self.codecs,
                    "-max_pixels", str(min(mk_limits.IMAGE_MAX_PIXELS + self.MAX_PIXELS_SLACK, 2 ** 31 - 1)), "-i", path,
                    "-an", "-sn", "-vf", f"fps={fps:.6f}", "-f", "image2pipe", "-c:v", "ppm", "-pix_fmt", "rgb24", "pipe:1"]
             try:
                 p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            except OSError as e:
-                raise BadRequest(f"video: cannot run ffmpeg ({e})")
+            except OSError as e:  # (its reason only: str(e) names the server's ffmpeg path)
+                raise BadRequest(f"video: cannot run ffmpeg ({e.strerror or type(e).__name__})")
             err = bytearray()
 
             def drain():  # (stderr in a thread: a chatty ffmpeg must not block on a full pipe)
@@ -428,6 +479,12 @@ class VideoDecoder:
             if fmt and n == 0:  # (-format_whitelist: a manifest, a playlist, another container)
                 raise BadRequest(f"video: {fmt[1][:40]} input is refused (the containers read: "
                                  f"{self.FORMATS.replace(',', ', ')})")
-            if n == 0:
-                msg = err.decode(errors="replace").strip().splitlines()
+            # (-codec_whitelist: the video stream's decoder is the last one refused, when ffmpeg could not open it; the
+            # refusals before it are the probing's, of audio decoders, which do not stop a decode)
+            off = re.findall(r"Codec \(([\w.-]+)\) not on whitelist", err.decode(errors="replace"))
+            if off and n == 0 and b"Error while opening decoder" in err:
+                raise BadRequest(f"video: the {off[-1][:40]} decoder is not on the server's list (--video-codecs: "
+                                 f"{self.codecs.replace(',', ', ')})")
+            if n == 0:  # (ffmpeg's last line; the temporary file as "input": ffmpeg <= 6.0 names it in full)
+                msg = err.decode(errors="replace").replace(path, "input").replace(d, ".").strip().splitlines()
                 raise BadRequest("video: no frames decoded" + (f" ({msg[-1][:300]})" if msg else ""))

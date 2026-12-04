@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""GPU checks of the C API: engine errors and their roll-backs, penalties, policies, the state digest after a reuse
-(scripts/gate.sh runs them).
-usage: capi_checks.py <libqwen38mk.so> <model.gguf> <draft_vocab> [case ...]
+"""GPU checks of the C API: engine errors and their roll-backs, penalties, policies, the state digest after a reuse, the
+API's own reports (scripts/gate.sh runs them).
+usage: capi_checks.py <libqwen38mk.so | qwen38mk.dll> <model.gguf> <draft_vocab> [case ...]
 
 It runs the given cases (default: every case), each in its own process, and prints one verdict each: PASS, FAIL, or
 SKIP with the reason (a case that cannot test what it is for on this machine). Exit status 1 when any case FAILed or
@@ -9,7 +9,7 @@ crashed, 2 on an unknown case, else 0.
 
 The out-of-memory cases never ask the device for more than its free VRAM, so they need no spill and give the same answer on
 every run (on WDDM / WSL2 the driver's CUDA sysmem fallback lets an allocation past the VRAM succeed in system memory, charged
-to Windows commit, so "ask for 30 GB and expect a failure" spilled 20-28 GB and failed only when Windows commit ran out):
+to Windows commit, so a request for 30 GB spills 20-28 GB and fails only when Windows commit runs out):
   slots_oom / ctor_oom      the out-of-memory comes from the device's current memory pool, capped (cuMemPoolCreate maxSize)
                             far below the free VRAM: the engine's own cudaMallocAsync fails part way, on any driver.
   slots_devoom / ctor_devoom  a device out-of-memory: the VRAM is filled to a known margin (a cuMemAlloc sized from
@@ -19,14 +19,16 @@ On WSL2 every device allocation is charged to Windows commit (also inside the VR
 CAPI_COMMIT_MIN_GB (default 45) of Windows commit free. CAPI_DEVOOM=0 skips them."""
 import ctypes
 import os
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 LIB, MODEL, DV = sys.argv[1:4]
 CASES = ("penalty", "slots_dup", "slot_ck", "slots_oom", "slots_fit", "ctor_oom", "slots_devoom", "ctor_devoom", "policy",
-         "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_step")
+         "model_values", "digest_q8", "digest_D", "digest_F", "digest_W1024", "park_step", "api_guards", "cancel", "api")
 PROMPT = b"<|im_start|>user\nWrite a short poem about a lighthouse.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 vp, ip = ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)
 SKIP_RC = 77  # a case's exit code for SKIP (automake's convention)
@@ -60,7 +62,9 @@ class Drv:
     """the CUDA driver API on the device's primary context (the one the engine's runtime uses)"""
 
     def __init__(self):
-        self.cu = ctypes.CDLL("libcuda.so.1")
+        # (Windows: the driver is System32's nvcuda.dll, given by its full path as ctypes there needs)
+        self.cu = ctypes.CDLL(os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "nvcuda.dll")
+                              if os.name == "nt" else "libcuda.so.1")
         self.dev = ctypes.c_int()
         self.ctx = ctypes.c_void_p()
         for r in (self.cu.cuInit(0), self.cu.cuDeviceGet(ctypes.byref(self.dev), 0),
@@ -110,8 +114,8 @@ class Drv:
 
     def cap(self, nbytes):
         """a pool of at most nbytes on the device, made its current pool (the engine's cudaMallocAsync source). None when
-        the driver does not enforce the cap (checked first, see cap_works) or the engine does not allocate from pools."""
-        if os.environ.get("MK_CUDAMALLOC", "")[:1] == "1" or not self.cap_works():
+        the driver does not enforce the cap (checked first, see cap_works)."""
+        if not self.cap_works():
             return None
         pool = self._pool(nbytes)
         if not pool:
@@ -154,7 +158,7 @@ def vram():
 
 
 def lib():
-    L = ctypes.CDLL(LIB)
+    L = ctypes.CDLL(os.path.abspath(LIB))  # (a path: ctypes on Windows does not look a bare name up in the current folder)
     L.mk_new2.restype, L.mk_new2.argtypes = vp, [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
     L.mk_last_error.restype = ctypes.c_char_p
     L.mk_free.argtypes = [vp]
@@ -226,15 +230,13 @@ NOCAP = ("the engine's allocations cannot be capped here: {}")
 
 
 def nocap_why():
-    if os.environ.get("MK_CUDAMALLOC", "")[:1] == "1":
-        return NOCAP.format("MK_CUDAMALLOC=1 (one cudaMalloc per buffer, outside any memory pool), so the request is not bounded")
     return NOCAP.format("the driver does not enforce a memory pool's maxSize (a 128 MiB allocation from a 64 MiB pool succeeded)")
 
 
 # ------------------------------------------------------------------------------------------------------------------- cases
 def case_penalty(L):
-    # penalties on the engine's own sequence, then slots: the lone-slot step used to apply them to the lane (exit 4) and a
-    # slot reset used to clear the lane's missing counts (-1, slot failed)
+    # penalties on the engine's own sequence, then slots: a lane has no penalty counts, which the lone-slot step must not
+    # apply (exit 4) nor a slot reset clear (-1, slot failed)
     h = new(L)
     if not check(bool(h), "engine", L):
         return False
@@ -257,8 +259,8 @@ def slot_seq(L, h, slot):
 
 
 def case_slots_dup(L):
-    # a slot listed twice is refused before anything runs: five ids used to write past Launch::ln, and two rows of one
-    # batched launch updated one slot's KV cache; mk_slots_step_mixed refuses before it feeds the prompt chunk
+    # a slot listed twice is refused before anything runs (five ids would write past Launch::ln, and two rows of one
+    # batched launch would update one slot's KV cache); mk_slots_step_mixed refuses before it feeds the prompt chunk
     h = new(L)
     if not check(bool(h), "engine", L):
         return False
@@ -299,8 +301,8 @@ def slot_ids(L, h, slot, k):
 
 
 def case_slot_ck(L):
-    # MK_EXACT: a slot prompt fed in chunks whose last chunk would be <= 32 tokens past a grid point (it used to save no
-    # checkpoint, so a repeat of the prompt reused nothing): the chunk before it takes them, which changes no row
+    # MK_EXACT: a slot prompt fed in chunks whose last chunk would be <= 32 tokens past a grid point (it would save no
+    # checkpoint, so a repeat of the prompt would reuse nothing): the chunk before it takes them, which changes no row
     os.environ["MK_EXACT"] = "1"
     h = new(L)
     if not check(bool(h), "engine", L):
@@ -322,7 +324,7 @@ def case_slot_ck(L):
         r = L.mk_slot_begin2(h, s, toks, 100, 0.0, 1.0, 20, 0.0, 1, 0, 0)
         ok &= check(r == 96, f"slot {s}: the prompt again resumes at its checkpoint at 96 (reused {r})", L)
     # a follow-up holding everything slot 0 decoded (its last prompt + reply + a new turn), sent with no slot_begin of the
-    # last prompt first: the engine goes back to the checkpoint inside that prompt itself (it used to keep the reply's
+    # last prompt first: the engine goes back to the checkpoint inside that prompt itself (it keeps none of the reply's
     # decoded rows), so the reply is the one of a slot that prefills the follow-up from scratch
     ok &= check(L.mk_slot_prefill(h, 0, 1 << 30) == 0 and slot_ids(L, h, 0, 16) is not None, "slot 0: 16 more tokens", L)
     fu = slot_seq(L, h, 0) + list(buf[100:140])
@@ -338,32 +340,92 @@ def case_slot_ck(L):
     return ok
 
 
+def _k32():
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.DeviceIoControl.restype = k32.SetFilePointerEx.restype = k32.SetEndOfFile.restype = ctypes.c_int
+    k32.DeviceIoControl.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p,
+                                    ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.c_void_p]
+    k32.SetFilePointerEx.argtypes = [ctypes.c_void_p, ctypes.c_longlong, ctypes.c_void_p, ctypes.c_ulong]
+    k32.SetEndOfFile.argtypes = [ctypes.c_void_p]
+    return k32
+
+
+def make_sparse(f):
+    """Windows: open file f marked sparse, so that extend() allocates no clusters (NTFS allocates an extended file's
+    clusters otherwise); True where an extension leaves a hole anyway (POSIX file systems), False if it could not be"""
+    if os.name != "nt":
+        return True
+    import msvcrt
+    got = ctypes.c_ulong()
+    FSCTL_SET_SPARSE = 0x000900C4
+    return bool(_k32().DeviceIoControl(msvcrt.get_osfhandle(f.fileno()), FSCTL_SET_SPARSE, None, 0, None, 0,
+                                       ctypes.byref(got), None))
+
+
+def extend(f, size):
+    """open file f extended to size bytes, its position at the new end: truncate on POSIX; on Windows SetEndOfFile, since
+    Python's truncate there (the CRT's _chsize_s) writes the zeros, which takes the space even in a sparse file"""
+    if os.name != "nt":
+        f.truncate(size)
+    else:
+        import msvcrt
+        f.flush()
+        k32, h = _k32(), msvcrt.get_osfhandle(f.fileno())
+        if not (k32.SetFilePointerEx(h, size, None, 0) and k32.SetEndOfFile(h)):
+            raise OSError(ctypes.get_last_error(), f"SetEndOfFile to {size} bytes failed")
+    f.seek(0, os.SEEK_END)
+
+
 def case_model_values(L):
-    # a model whose RoPE base or RMS epsilon is not the one compiled in is refused. A sparse copy of the model with one key
-    # changed: the same size and header, no tensor data, as neither the vocabulary nor the refusal reads any
+    # a model whose RoPE base, RMS epsilon, rotated dimensions, IMROPE sections or attention interval is not the one
+    # compiled in is refused, and so is a draft vocabulary with bytes after its last whole id. A sparse copy of the model
+    # with one value changed at a time: the same size and header, no tensor data, as neither the vocabulary nor the
+    # refusals read any (one copy, its first 64 MiB rewritten for each value)
+    with tempfile.TemporaryDirectory() as d:  # (a volume where the copy cannot be sparse needs the model's size free)
+        with open(os.path.join(d, "probe"), "wb") as f:
+            sparse = make_sparse(f)
+        if not sparse and shutil.disk_usage(d).free < os.path.getsize(MODEL) + GiB:
+            skip(f"the temporary folder's volume ({d}) cannot hold a sparse copy of the model and has less free space than it")
+            return None
     with open(MODEL, "rb") as f:
         head = f.read(64 * MiB)
     ok = True
-    for key, val in ((b"qwen35.rope.freq_base", 10000.0), (b"qwen35.attention.layer_norm_rms_epsilon", 1e-5)):
-        at = head.find(struct.pack("<Q", len(key)) + key)
-        if not check(at >= 0, f"{key.decode()} is in the model's first 64 MiB"):
-            ok = False
-            continue
-        at += 8 + len(key)
-        if not check(struct.unpack_from("<I", head, at)[0] == 6, f"{key.decode()} is a float32"):
-            ok = False
-            continue
-        changed = bytearray(head)
-        struct.pack_into("<f", changed, at + 4, val)
-        with tempfile.TemporaryDirectory() as d:
-            path = os.path.join(d, "changed.gguf")
-            with open(path, "wb") as f:
+    # (key, its GGUF type, the value's offset after the type: a scalar 4, an array's first element 16 (after its element
+    # type and count), its struct format, the value)
+    cases = ((b"qwen35.rope.freq_base", 6, 4, "<f", 10000.0), (b"qwen35.attention.layer_norm_rms_epsilon", 6, 4, "<f", 1e-5),
+             (b"qwen35.rope.dimension_count", 4, 4, "<I", 128), (b"qwen35.rope.dimension_sections", 9, 16, "<i", 12),
+             (b"qwen35.full_attention_interval", 4, 4, "<I", 8))
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "changed.gguf")
+        with open(path, "wb") as f:
+            make_sparse(f)
+            extend(f, os.path.getsize(MODEL))
+        for key, typ, off, fmt, val in cases:
+            at = head.find(struct.pack("<Q", len(key)) + key)
+            if not check(at >= 0, f"{key.decode()} is in the model's first 64 MiB"):
+                ok = False
+                continue
+            at += 8 + len(key)
+            elem = struct.unpack_from("<I", head, at + 4)[0] if typ == 9 else None
+            if not check(struct.unpack_from("<I", head, at)[0] == typ and elem in (None, 4, 5),
+                         f"{key.decode()} is of type {typ}" + (" (i32 / u32 elements)" if typ == 9 else "")):
+                ok = False
+                continue
+            changed = bytearray(head)
+            struct.pack_into(fmt, changed, at + off, val)
+            with open(path, "r+b") as f:
                 f.write(changed)
-                f.truncate(os.path.getsize(MODEL))
             h = L.mk_new2(path.encode(), 8192, 7, DV.encode(), 1, 0)
             ok &= check(not h and key.decode() in err(L), f"{key.decode()} = {val:g}: refused ({err(L)})")
             if h:
                 L.mk_free(h)
+        dv = os.path.join(d, "dv3.bin")
+        with open(dv, "wb") as f:
+            f.write(b"\0\0\0")
+        h = L.mk_new2(MODEL.encode(), 8192, 7, dv.encode(), 1, 0)
+        ok &= check(not h and "after its last whole id" in err(L), f"a draft vocabulary of 3 bytes: refused ({err(L)})")
+        if h:
+            L.mk_free(h)
     h = new(L)
     ok &= check(bool(h), "the model itself loads", L)
     if h:
@@ -395,8 +457,8 @@ def slots_rollback(L, D, h, what, devoom=False):
 
 
 def case_slots_oom(L):
-    # slots_open failing part way through its allocations rolls back: a second open succeeds (it used to say "slots are open
-    # already" over the half-built lanes). The failure: the pool the engine allocates from is capped below the free VRAM.
+    # slots_open failing part way through its allocations rolls back: a second open succeeds (no "slots are open already"
+    # over half-built lanes). The failure: the pool the engine allocates from is capped below the free VRAM.
     D = Drv()
     h = new(L)
     if not check(bool(h), "engine", L):
@@ -420,8 +482,8 @@ def case_slots_oom(L):
 
 
 def case_slots_fit(L):
-    # slots that cannot fit in the free device memory are refused before anything is allocated (they used to be
-    # allocated until the device ran out, and with the sysmem fallback went on into system memory). Bounded on any build:
+    # slots that cannot fit in the free device memory are refused before anything is allocated (else they allocate until
+    # the device runs out, and with the sysmem fallback go on into system memory). Bounded on any build:
     # the pool is capped below the free VRAM, so a build without the check fails at the cap instead of spilling.
     D = Drv()
     h = new(L)
@@ -493,7 +555,7 @@ def ctor_rollback(L, D, v0, h1, what, devoom=False, fill=None):
 
 
 def case_ctor_oom(L):
-    # a second engine that runs out of memory part way frees what it allocated (it used to keep it), the first one's free
+    # a second engine that runs out of memory part way frees what it allocated, the first one's free
     # gives everything back, and a third starts. The failure: engine 2 allocates from a pool capped below the free VRAM.
     D = Drv()
     v0 = D.free()
@@ -596,7 +658,7 @@ def case_ctor_devoom(L):
 
 
 def case_policy(L):
-    # a constructor that throws after the engine is built (a bad MK_POLICY) deletes it (it used to leak the whole engine)
+    # a constructor that throws after the engine is built (a bad MK_POLICY) deletes it
     v0 = vram()
     os.environ["MK_POLICY"] = "garbage"  # (no key=value: set_policy throws after the Impl is built)
     h = new(L)
@@ -684,6 +746,137 @@ def case_park_step(L):
     ok &= check(L.mk_side_end(h) == 1, "the side request ran, the conversation is back", L)
     ok &= check(L.mk_step(h, out, 16) < 0 and "prefill first" in err(L), "mk_step right away: refused", L)
     ok &= check(decode(feed(more)) == want, "after a prefill: the 48 greedy ids of the conversation never parked")
+    L.mk_free(h)
+    return ok
+
+
+def case_api_guards(L):
+    # refusals that change nothing: mk_step after a truncate of an emitted token, a rewind or a reset (the sequence no
+    # longer ends where the device decodes next: prefill first), a malformed or out-of-range policy value, mk_free(NULL);
+    # after each, the next prefill decodes again
+    L.mk_truncate.argtypes = [vp, ctypes.c_int]
+    L.mk_rewind_to.argtypes = [vp, ctypes.c_int]
+    L.mk_reset.argtypes = [vp]
+    L.mk_set_policy.argtypes = [vp, ctypes.c_char_p]
+    L.mk_sequence.argtypes = [vp, ip, ctypes.c_int]
+    L.mk_checkpoints.argtypes = [vp, ip, ctypes.c_int]
+    h = new(L)
+    if not check(bool(h), "engine", L):
+        return False
+    toks, n = ids(L, h)
+    out = (ctypes.c_int * 16)()
+
+    def seq():
+        k = L.mk_sequence(h, None, 0)
+        a = (ctypes.c_int * max(k, 1))()
+        L.mk_sequence(h, a, k)
+        return list(a[:k])
+
+    def refused(what):
+        return check(L.mk_step(h, out, 16) < 0 and "prefill first" in err(L), f"mk_step after {what}: refused", L)
+
+    def feed(t):
+        return L.mk_prefill(h, (ctypes.c_int * len(t))(*t), len(t)) >= 0
+
+    ok = check(L.mk_step(h, out, 16) < 0 and "prefill first" in err(L), "mk_step before any prefill: refused", L)
+    ok &= check(L.mk_prefill(h, toks, n) >= 0 and main_steps(L, h, 3), "prefill + 3 steps", L)
+    s = seq()
+    ok &= check(L.mk_truncate(h, len(s) - 1) == 0, "truncate the last emitted token", L)
+    ok &= refused("the truncate")
+    ok &= check(feed(s[-1:]) and main_steps(L, h, 3), "the token again as a prefill, then 3 steps", L)
+    ok &= check(L.mk_truncate(h, len(seq())) == 0 and main_steps(L, h, 1), "a truncate that drops nothing: steps go on", L)
+    a = (ctypes.c_int * 64)()
+    cks = list(a[:max(0, min(64, L.mk_checkpoints(h, a, 64)))])
+    if check(bool(cks), f"a checkpoint to rewind to ({cks})", L):
+        s = seq()
+        ok &= check(L.mk_rewind_to(h, cks[-1]) == 0, f"rewind to {cks[-1]}", L)
+        ok &= refused("the rewind")
+        ok &= check(feed(s[cks[-1]:cks[-1] + 8]) and main_steps(L, h, 2), "8 tokens prefilled from there, then 2 steps", L)
+    else:
+        ok = False
+    L.mk_reset(h)
+    ok &= refused("a reset")
+    for spec in (b"depth=3", b"depth=1x", b"stop=nan", b"drop4=-1", b"dmin=-1", b"chain=0.5", b"stop=0.4abc", b"dctx=1e3"):
+        ok &= check(L.mk_set_policy(h, spec) < 0 and err(L).startswith("policy: " + spec.decode().split("=")[0] + "="),
+                    f"policy {spec.decode()}: refused ({err(L)})")
+    for spec in (b"depth=2,dmin=3", b"stop=0.9,drop=0.9", b"g7=0,droplast=0.9", b"stop2=0.6,drop4=0.5", b"dctx=600", b""):
+        ok &= check(L.mk_set_policy(h, spec) == 0, f"policy {spec.decode() or '(defaults)'}: taken", L)
+    ok &= check(L.mk_prefill(h, toks, n) >= 0 and main_steps(L, h, 3), "prefill + 3 steps after the refusals", L)
+    L.mk_free(None)
+    ok &= check(True, "mk_free(NULL) returned")
+    L.mk_free(h)
+    return ok
+
+
+def case_api(L):
+    """The C API's own reports: mk_api_version is qwen38_mk_c.h's QWEN38_MK_API_VERSION, mk_build_info's maxd the build's
+    MAXD; mk_stats2 gives mk_stats' counters and the page-locked host memory, which moves by exactly the host store's
+    chunks as they are allocated and freed and grows with the slots' checkpoints; a lone slot's steps count into that
+    slot's counters only, not the engine's own."""
+    import json
+    import re
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "qwen38_mk_c.h"), encoding="utf-8") as f:
+        want = int(re.search(r"^#define QWEN38_MK_API_VERSION (\d+)$", f.read(), re.M).group(1))
+    lp, llp = ctypes.POINTER(ctypes.c_long), ctypes.POINTER(ctypes.c_longlong)
+    L.mk_api_version.restype, L.mk_api_version.argtypes = ctypes.c_int, []
+    L.mk_build_info.restype, L.mk_build_info.argtypes = ctypes.c_char_p, []
+    L.mk_stats2.argtypes = [vp, llp, ctypes.c_int]
+    L.mk_stats.argtypes = [vp, lp, lp, lp]
+    L.mk_store_budget.argtypes = [vp, ctypes.c_longlong]
+    L.mk_store_reserve.argtypes = [vp, ctypes.c_longlong]
+    L.mk_store_info.argtypes = [vp, llp, ctypes.c_int]
+    L.mk_slot_stats.argtypes = [vp, ctypes.c_int, lp, lp, lp]
+    v = L.mk_api_version()
+    ok = check(v == want, f"mk_api_version {v}: qwen38_mk_c.h's {want}")
+    b = json.loads(L.mk_build_info().decode())
+    maxd = 16 if re.search(r"-D\s*MK_MAXD=(16|0[xX]10|020)(?![\w.])", b.get("flags", "")) else 8
+    ok &= check(b.get("maxd") == maxd, f"mk_build_info maxd {b.get('maxd')}: {maxd} for the flags {b.get('flags')!r}")
+    h = new(L)
+    if not check(bool(h), "engine", L):
+        return False
+
+    def stats2():
+        out = (ctypes.c_longlong * 7)()
+        return list(out[:L.mk_stats2(h, out, 7)])
+
+    def stats():
+        c = [ctypes.c_long() for _ in range(3)]
+        L.mk_stats(h, *[ctypes.byref(x) for x in c])
+        return [x.value for x in c]
+
+    def allocated():  # (the host store's chunks: mk_store_info's out[1])
+        out = (ctypes.c_longlong * 10)()
+        return out[1] if L.mk_store_info(h, out, 10) >= 2 else -1
+
+    s0 = stats2()
+    if not check(len(s0) == 7, f"mk_stats2: {len(s0)} values (7)", L):
+        L.mk_free(h)
+        return False
+    ok &= check(s0[6] > 0, f"{s0[6] / MiB:.1f} MiB pinned after the load")
+    toks, n = ids(L, h)
+    ok &= check(L.mk_prefill(h, toks, n) >= 0 and main_steps(L, h, 3), "prefill + 3 steps", L)
+    s1 = stats2()
+    ok &= check(s1[:3] == stats() and s1[0] - s0[0] == 3 and 1 <= s1[3] <= 16,
+                f"mk_stats2's counters {s1[:3]} are mk_stats', 3 more cycles, the last step's T {s1[3]}")
+    p0, a0 = stats2()[6], allocated()
+    ok &= check(L.mk_store_budget(h, 256 * MiB) == 0 and L.mk_store_reserve(h, 128 * MiB) == 0,
+                "host store: budget 256 MiB, 128 MiB reserved", L)
+    p1, a1 = stats2()[6], allocated()
+    ok &= check(a1 - a0 >= 128 * MiB and p1 - p0 == a1 - a0,
+                f"pinned +{(p1 - p0) / MiB:.1f} MiB: the store's chunks, +{(a1 - a0) / MiB:.1f} MiB")
+    ok &= check(L.mk_store_budget(h, 0) == 0, "host store: budget 0", L)
+    p2, a2 = stats2()[6], allocated()
+    ok &= check(a2 == a0 and p2 == p0, f"the chunks freed: pinned back at {p2 / MiB:.1f} MiB ({p0 / MiB:.1f})")
+    ok &= check(L.mk_slots_open2(h, 2, 4096, 0) > 0, "slots_open 2 x 4096", L)
+    pre = stats2()
+    ok &= check(pre[6] > p2, f"the slots' checkpoints pinned: +{(pre[6] - p2) / MiB:.1f} MiB")
+    ok &= check(begin(L, h, 0, toks, n) and slot_steps(L, h, [0], 4), "slot 0 alone: begin + prefill, 4 step calls", L)
+    c = [ctypes.c_long() for _ in range(3)]
+    ok &= check(L.mk_slot_stats(h, 0, *[ctypes.byref(x) for x in c]) == 0, "mk_slot_stats", L)
+    post = stats2()
+    ok &= check(c[0].value == 3 and post[:3] == pre[:3],
+                f"the lone slot's 3 cycles (the first call: its prefill's token) are the slot's ({c[0].value}), the "
+                f"engine's own counters unchanged ({post[:3]} after {pre[:3]})")
     L.mk_free(h)
     return ok
 
@@ -892,6 +1085,102 @@ def case_digest_W1024(L):
     return ok
 
 
+def case_cancel(L):
+    """A prefill stopped by mk_cancel keeps nothing of itself (MKEngine::cancel: what a client leaving during a long prompt
+    runs). With the flag set before the call it stops at its first chunk boundary and returns -2; the checkpoints it saved
+    are gone and so are those it evicted to make room for them (ck_assign, before its first chunk: their slots may hold its
+    snapshots), and the sequence is back at the newest checkpoint left from before the call. The rest fed again from there
+    gives the state of a fresh prefill of the same tokens, bitwise, and the same next 64 greedy ids (MK_EXACT, MK_PF_CAP
+    1024: the stopped part spans several chunks). A slot's prefill (mk_slot_prefill -2, the --agents path) likewise: fed on,
+    its next 64 greedy ids are those of a slot fed whole."""
+    os.environ.update({"MK_EXACT": "1", "MK_CK_SLOTS": "8", "MK_PF_CAP": "1024"})
+    L.mk_prefill_cks.argtypes = [vp, ip, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int]
+    L.mk_state_digest.argtypes = [vp, ctypes.POINTER(ctypes.c_ulonglong), ctypes.c_int]
+    L.mk_checkpoints.argtypes = [vp, ip, ctypes.c_int]
+    L.mk_sequence.argtypes = [vp, ip, ctypes.c_int]
+    L.mk_cancel.argtypes = [vp, ctypes.c_int]
+    L.mk_reset.argtypes = [vp]
+    L.mk_set_sampling.argtypes = [vp, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_ulonglong]
+    h = new(L, 32768)
+    if not check(bool(h), "the engine starts", L):
+        return False
+    L.mk_set_sampling(h, 0.0, 1.0, 0, 0.0, 0)
+    text = reuse_text(400)
+    buf = (ctypes.c_int * (len(text) + 16))()
+    N = L.mk_tokenize(h, text, len(text), buf, len(text) + 16)
+    assert N > 0, err(L)
+    toks = list(buf[:N])
+    grid = list(range(1024, N, 1024))
+
+    def prefill(t, cks):
+        arr = (ctypes.c_int * len(t))(*t)
+        ca = (ctypes.c_int * max(len(cks), 1))(*cks)
+        return L.mk_prefill_cks(h, arr, len(t), ca, len(cks), -1)
+
+    def digest():
+        n = L.mk_state_digest(h, None, 0)
+        assert n > 0, err(L)
+        a = (ctypes.c_ulonglong * n)()
+        L.mk_state_digest(h, a, n)
+        return list(a)
+
+    def decode(first, n=64):
+        out, got = (ctypes.c_int * 16)(), [first]
+        for _ in range(n):
+            if len(got) >= n:
+                break
+            k = L.mk_step(h, out, 16)
+            assert k >= 0, err(L)
+            got += list(out[:k])
+        return got[:n]
+
+    def checkpoints():
+        n = L.mk_checkpoints(h, None, 0)
+        a = (ctypes.c_int * max(n, 1))()
+        L.mk_checkpoints(h, a, n)
+        return list(a[:n])
+
+    M = N // 2 // 32 * 32  # (on the 32-token scan grid, where MK_EXACT's prefills start)
+    ok = check(N - M > 3 * 1024, f"the prompt ({N} tokens): its second half spans more than three prefill chunks")
+    first = prefill(toks, grid)
+    assert first >= 0, err(L)
+    fresh, ids0 = digest(), decode(first)
+    L.mk_reset(h)
+    assert prefill(toks[:M], [c for c in grid if c < M]) >= 0, err(L)
+    before = checkpoints()
+    L.mk_cancel(h, 1)
+    r = prefill(toks[M:], [c for c in grid if c >= M])
+    L.mk_cancel(h, 0)
+    ok &= check(r == -2, f"the second half with mk_cancel set: stopped (returned {r}, -2 expected)", None if r == -2 else L)
+    pos, kept = L.mk_sequence(h, None, 0), checkpoints()
+    ok &= check(set(kept) <= set(before) and pos == max(kept, default=0) and pos <= M,
+                f"the sequence back at the newest checkpoint left from before it ({pos}; kept {kept} of {before}), none of "
+                "the stopped prefill's")
+    first = prefill(toks[pos:], [c for c in grid if c > pos])
+    ok &= check(first >= 0, f"the rest fed again from {pos}", L)
+    ok &= check(first >= 0 and digest() == fresh, "state bitwise equal to the fresh prefill")
+    ok &= check(first >= 0 and decode(first) == ids0, "and the next 64 greedy ids equal")
+    ok &= check(L.mk_slots_open2(h, 2, 16384, 0) > 0, "slots_open 2 x 16384", L)
+    arr = (ctypes.c_int * N)(*toks)
+    for s in (0, 1):
+        ok &= check(L.mk_slot_begin2(h, s, arr, N, 0.0, 1.0, 20, 0.0, 1, 0, 0) == 0, f"slot {s}: begin the prompt", L)
+    ok &= check(L.mk_slot_prefill(h, 1, 1 << 30) == 0, "slot 1: fed whole", L)
+    L.mk_cancel(h, 1)
+    r = L.mk_slot_prefill(h, 0, 1 << 30)
+    L.mk_cancel(h, 0)
+    ok &= check(r == -2, f"slot 0 with mk_cancel set: stopped (returned {r}, -2 expected)", None if r == -2 else L)
+    left = 1
+    for _ in range(64):  # (each call feeds what is left)
+        left = L.mk_slot_prefill(h, 0, 1 << 30)
+        if left <= 0:
+            break
+    ok &= check(left == 0, "slot 0: the rest fed on", L)
+    got = [slot_ids(L, h, s, 64) for s in (0, 1)]
+    ok &= check(got[0] is not None and got[0] == got[1], "slot 0 after the stop and slot 1 fed whole: the same 64 greedy ids", L)
+    L.mk_free(h)
+    return ok
+
+
 def win_commit_free_gb():
     """Windows commit free (GB) from WSL / Windows, None where it cannot be read (native Linux)"""
     try:
@@ -903,18 +1192,22 @@ def win_commit_free_gb():
         return None
 
 
-def commit_gate(c):
+def commit_gate(c, wait_s=120.0):
     """the devoom cases may go up to OVER past the VRAM: on Windows / WSL2 they start only with CAPI_COMMIT_MIN_GB (default
-    45) of Windows commit free, waiting up to 120 s for it (an earlier case's teardown). A reason to SKIP, or None."""
+    45) of Windows commit free, asking every 5 s for up to wait_s (an earlier case's teardown; one reading may take up to
+    its 60 s timeout). A reason to SKIP, or None."""
     need = float(os.environ.get("CAPI_COMMIT_MIN_GB", "45"))
     if not c.endswith("devoom") or need <= 0 or os.environ.get("CAPI_DEVOOM", "1") == "0":
         return None
-    for _ in range(25):
+    t0 = time.monotonic()
+    while True:
         g = win_commit_free_gb()
         if g is None or g >= need:
             return None
-        subprocess.run(["sleep", "5"])
-    return f"commit guard: Windows commit free {g} GB < {need} GB (CAPI_COMMIT_MIN_GB) after 120 s"
+        if time.monotonic() - t0 >= wait_s:
+            break
+        time.sleep(5)
+    return f"commit guard: Windows commit free {g} GB < {need} GB (CAPI_COMMIT_MIN_GB) after {time.monotonic() - t0:.0f} s"
 
 
 if __name__ == "__main__":

@@ -4,9 +4,11 @@
 
 #include <array>
 #include <memory>
+#include "env_num.h"
 #include "mk_shared.cuh"
 #include "mk_launch.h"
 #include "dspine.h"
+#include "host_pin.h" // (every pinned host allocation: mk_host_alloc / mk_host_free)
 
 using namespace mk;
 
@@ -40,8 +42,9 @@ struct MKEngine::Impl {
     bool stale_replay = false, stale_pcnt = false;
     // draft-depth policy (MKEngine::set_policy). Default: up to n_draft drafts, the on-device gate on the running
     // product c_k of the MTP's own top-1 probabilities stops drafting after draft k >= 2 when c_k < 0.4 and drops
-    // the 4th draft (the T = 5 verify row) when c_4 < 0.4; sampled drafts when sampling. Tuned on replayed logs
-    // + live A/B. "depth=0,drop=0,stop=0,chain=0,h1=0": depth rule 0, no stop gates, top-1 drafts when sampling; the
+    // the 4th draft (the T = 5 verify row) when c_4 < 0.4 (thresholds tuned on replayed decode logs); sampled drafts
+    // when sampling.
+    // "depth=0,drop=0,stop=0,chain=0,h1=0": depth rule 0, no stop gates, top-1 drafts when sampling; the
     // one gate left drops the deepest draft when its own probability (chain=0, not the product) is below droplast 0.4.
     struct Policy {
         int depth = 1;       // 0: n_draft - 1 after a cycle with a rejection (at least 3), 1: always n_draft,
@@ -61,8 +64,8 @@ struct MKEngine::Impl {
         int dctx = INT_MAX;
         // g7 (default on): at depth > 5 (the wide tier T 6-8 costs the same per cycle, a draft there only its ~0.5 ms MTP
         // pass) the gates are stop after drafts 2-4 below 0.25, drop draft 5 below 0.3 (stay at T <= 5), stop after drafts
-        // 5-6 below 0.3, never drop the deepest draft (from an offline policy search on open-policy logs; greedy output
-        // is unchanged). Any explicit stop / drop key turns it off.
+        // 5-6 below 0.3, never drop the deepest draft (greedy output is unchanged; values from a policy search on logged
+        // drafts). Any explicit stop / drop key turns it off.
         int g7 = 1;
         float dstop = 0.5f, tier = 3.0f; // deep chain: g7's stop past draft 7; drafts 8.. verified if their chain sum >= tier
         int gate_chain = 1;
@@ -120,7 +123,7 @@ struct MKEngine::Impl {
     void ctl_fetch(Ctl & c);
     bool err_mtp_warned = false;
 #if MK_TEST_NAN
-    int test_nan_at = getenv("MK_TEST_NAN_AT") ? atoi(getenv("MK_TEST_NAN_AT")) : 0, test_nan_n = 0;
+    int test_nan_at = mkenv::env_int("MK_TEST_NAN_AT", 0), test_nan_n = 0;
 #endif
     void launch_failed();
     // Rewrites hb.rope's rows from the first position where `spans` and `rope_spans` differ (none: no copy). Text rows are
@@ -148,9 +151,10 @@ struct MKEngine::Impl {
     //   prefill has uploaded its tokens (ck_issue_restore: nothing on stream 0 then queues behind it on the copy
     //   engine); stream 0 waits for a group's event only before the first kernel that reads that group's state
     //   (pf_run: dn_prep of the group's first layer). Same bytes, same order of use: bit-identical.
-    // If the scratch is too small for the end snapshot (MK_PF_CAP below ~640), the end save copies straight from the
-    // state and stream 0 waits for it before the state is next modified; below 384 there are too few staging slots
-    // too: only ck_exact is saved inside a prompt, by two pf_runs around it (MK_EXACT: no checkpoint inside it).
+    // If the scratch is too small for the end snapshot (MK_PF_CAP below 640, below 768 with every gate / up pair fused),
+    // the end save copies straight from the state and stream 0 waits for it before the state is next modified; below
+    // 384 there are too few staging slots too: only ck_exact is saved inside a prompt, by two pf_runs around it
+    // (MK_EXACT: no checkpoint inside it).
     static constexpr size_t CK_SL = (size_t) NVH * 128 * 128, CK_CL = (size_t) CONV_RING * QKV; // floats per DeltaNet layer
     static constexpr size_t CK_NS = 48 * CK_SL, CK_NC = 48 * CK_CL, CK_NH = (size_t) H_RING * D;
     static constexpr int CK_NG = 5;
@@ -262,10 +266,14 @@ struct MKEngine::Impl {
     // pins slot si for the request stamped t; beyond pin_max the least recently requested other pin is released
     void pin_set(int si, unsigned t);
     // Slots for checkpoints at the new positions `want` (ascending): free ones, else evicting by coverage. While
-    // there are more checkpoints (existing + new) than slots, the one dropped is the one (not `keep`; the slot of a
-    // restore whose copies may still run only if nothing else is left) whose removal leaves the smallest gap relative
-    // to its distance from the end E: (next - prev) / (E - prev). Old checkpoints thin out geometrically, recent ones
-    // stay dense. Returns the slot of each new position (-1: dropped); evicted slots become free.
+    // there are more checkpoints (existing + new) than slots, one is dropped (not `keep`; the slot of a restore whose
+    // copies may still run only if nothing else is left). With nr = min(4, slots / 2), the last E / (slots - nr + 1)
+    // positions are the recent part: there the one dropped leaves the smallest gap relative to its distance from the
+    // end E, (next - prev) / (E - prev), so they stay dense near the end. Before it the one dropped leaves the smallest
+    // gap, next - prev, so those stay evenly spaced. The older part gives one up while it holds more than slots - nr
+    // (more when the recent part has fewer than nr), else the recent part does; checkpoints age into the older part as
+    // E grows. A prompt that diverges deep in a long sequence so resumes within about E / (slots - nr + 1) positions
+    // of the divergence. Returns the slot of each new position (-1: dropped); evicted slots become free.
     // A side request (sw_on) takes free slots that hold none of the kept sequence's checkpoints first (one holding a
     // kept pinned checkpoint last); a slot that does gets its block saved to the host store before it is handed out
     // (sw_ck_take; no room: no checkpoint there). Pinned checkpoints and the new positions wpin marks (pin requests) are
@@ -299,19 +307,26 @@ struct MKEngine::Impl {
     void dv_truncate(size_t n);
     Ctl hctl{};
 
-    // Watchdog. Every wait for the device in the run-time paths goes through wait_device(), which records an
-    // event and polls it with a deadline (MK_WATCHDOG: seconds per decode launch, default 60; prefill chunks and
-    // checkpoint copies get at least 120 s; 0 = the runtime's plain blocking waits). The CUDA runtime's own waits
-    // never time out: after a GPU / driver fault the WSL2 guest is not told about (nvlddmkm event 153 on the Windows
-    // side, no error in the guest) the host thread would spin indefinitely with an idle GPU.
+    // Watchdog. The run-time waits for the device's work go through wait_device(), wait_event() or wait_all(), which
+    // record an event and poll it with a deadline (MK_WATCHDOG: seconds per decode launch, default 60; prefill chunks,
+    // checkpoint, park and side request copies get at least 120 s, wd_long(); 0 = the runtime's plain blocking waits).
+    // The CUDA runtime's own waits never time out: after a GPU / driver fault the WSL2 guest is not told about (nvlddmkm
+    // event 153 on the Windows side, no error in the guest) the host thread would spin indefinitely with an idle GPU.
     // The watchdog turns that into a message and exit code 3. The first wd_spin_s of a wait spin (a decode launch
-    // finishes in 20-35 ms, so no latency is added); after that it sleeps between polls.
+    // finishes in 20-35 ms, so no latency is added); after that it sleeps between polls. Teardown, the test and debug
+    // helpers, MK_KV_EMU builds, the state-file warm-up (MK_STATE_WARM_MS long) and the short synchronous copies of
+    // control words and ids use the runtime's blocking waits.
     cudaEvent_t wd_ev = nullptr;
     double wd_limit = 60.0, wd_spin_s = 0.25;
     int wd_T = 0, wd_mode = -1;
+    // the limit of the waits for work that may take longer than a decode launch: MK_WATCHDOG, at least 120 s (0: none)
+    double wd_long() const { return wd_limit > 0.0 ? std::max(wd_limit, 120.0) : 0.0; }
     void wait_device(const char * what, double limit);
     // the same deadline for an event recorded elsewhere (the checkpoint copy stream)
     void wait_event(cudaEvent_t ev, const char * what, double limit);
+    // the work of every engine stream so far (stream 0, ck_sv, ck_st, pf_s2, pf_s3) with the deadline limit each, then
+    // cudaDeviceSynchronize, which also waits for other streams' work (the keep-warm load stops before engine calls)
+    void wait_all(const char * what, double limit);
 
     // MK_MEMLOG=1: device memory accounting. Each mark prints the bytes dalloc'd since the previous mark
     // and the drop of cudaMemGetInfo's free memory over the same span (the difference is allocation
@@ -320,10 +335,9 @@ struct MKEngine::Impl {
     size_t alloc_bytes = 0, mark_alloc = 0, mark_free = 0;
     long launches_seen = 0, pf_runs_seen = 0;
     void mem_mark(const char * tag);
-    // MK_RESERVE_EARLY=1 (loader.cu): the local-memory reservation (stack limit stack_res, mk_cycle's frame) at the context and
-    // the kernels' lazy loads before the KV cache is sized, which is then checked against what is really left (it refuses
-    // with the -c that fits); vram_check warns at load end and after the first launch if the device is full
-    bool reserve_early = false;
+    // (loader.cu) the local-memory reservation (stack limit stack_res, mk_cycle's frame) at the context and the kernels'
+    // lazy loads before the KV cache is sized, which is then checked against what is really left (it refuses with the -c
+    // that fits); vram_check warns at load end and after the first launch if the device is full
     size_t stack_res = 0;
     void vram_check(const char * where);
 
@@ -343,7 +357,7 @@ struct MKEngine::Impl {
 
     // Device buffers come from the default memory pool (stream-ordered allocator, never trimmed): it packs the
     // allocations, where cudaMalloc rounds each one up to whole 2 MiB pages (~0.5 GB over the ~900 weight tensors).
-    // MK_CUDAMALLOC=1: plain cudaMalloc.
+    // A device without memory pools: plain cudaMalloc.
     bool pool_init = false, use_pool = true;
     int cuda_dev = 0;    // the device current at construction (a caller's cudaSetDevice)
     double dalloc_s = 0; // time in dalloc (load report)
@@ -359,16 +373,18 @@ struct MKEngine::Impl {
         void * p;
         if (!pool_init) {
             pool_init = true;
-            poison = getenv("MK_POISON") && atoi(getenv("MK_POISON")) != 0;
+            poison = mkenv::env_int("MK_POISON", 0) != 0;
             if (poison) {
-                for (const char * s = getenv("MK_POISON_SKIP"); s && *s; s = strchr(s, ',') ? strchr(s, ',') + 1 : "")
-                    poison_skip.push_back(atol(s));
+                for (const char * s = getenv("MK_POISON_SKIP"); s && *s; s = strchr(s, ',') ? strchr(s, ',') + 1 : "") {
+                    const char * c = strchr(s, ',');
+                    const std::string item = c ? std::string(s, c) : std::string(s);
+                    if (const auto v = mkenv::parse_int("MK_POISON_SKIP", item.c_str(), LONG_MIN, LONG_MAX)) poison_skip.push_back((long) *v);
+                }
                 fprintf(stderr, "[mk] MK_POISON=1: device allocations filled with 0xFF bytes (test mode; %zu skipped)\n", poison_skip.size());
             }
-            const char * cm = getenv("MK_CUDAMALLOC");
             int ok = 0;
             cudaDeviceGetAttribute(&ok, cudaDevAttrMemoryPoolsSupported, cuda_dev);
-            use_pool = ok && !(cm && cm[0] == '1');
+            use_pool = ok != 0;
             if (use_pool) {
                 cudaMemPool_t pool;
                 CK(cudaDeviceGetDefaultMemPool(&pool, cuda_dev));
@@ -383,7 +399,12 @@ struct MKEngine::Impl {
         } else {
             CK(cudaMalloc(&p, n * sizeof(T) + 16));
         }
-        allocs.push_back(p); // (before the fill: a buffer whose fill fails is freed with the others)
+        try { // (before the fill: a buffer whose fill fails is freed with the others)
+            allocs.push_back(p);
+        } catch (...) {
+            use_pool ? cudaFreeAsync(p, 0) : cudaFree(p);
+            throw;
+        }
         alloc_bytes += n * sizeof(T) + 16;
         if (poison) {
             const bool skip = zero == DA_INIT0 || std::find(poison_skip.begin(), poison_skip.end(), n_dalloc) != poison_skip.end();
@@ -399,10 +420,9 @@ struct MKEngine::Impl {
         return (T *) p;
     }
 
-    // A tensor of the file in a type the kernels read. Q3_K and IQ3_S are re-encoded as Q6_K and
-    // IQ4_NL as Q8_0, exactly: every weight is a small integer times an fp16 scale in both (checked
-    // bit for bit against ggml's dequantization of the source row; signed zeros compare equal). `to == T_F32` dequantizes
-    // (ssm_alpha / ssm_beta, which are folded into fp32 rows).
+    // A tensor of the file in a type the kernels read. Q3_K and IQ3_S are re-encoded as Q6_K, IQ4_NL and Q4_0 as Q8_0,
+    // exactly: every weight is a small integer times an fp16 scale in both (checked bit for bit against ggml's dequantization
+    // of the source row; signed zeros compare equal). `to == T_F32` dequantizes (ssm_alpha / ssm_beta, which are folded into fp32 rows).
     struct Src {
         uint32_t type = 0;
         std::vector<uint64_t> ne;
@@ -412,6 +432,7 @@ struct MKEngine::Impl {
     };
     // a tensor's shape is [k, n] (any further dimensions 1): its bytes are exactly n rows of k (gguf::shape_is)
     static bool shape2(const std::vector<uint64_t> & ne, uint64_t k, uint64_t n) { return gguf::shape_is(ne, {k, n}); }
+    const bool reenc3 = getenv("MK_REENC3") && atoi(getenv("MK_REENC3")) != 0;
     int n_conv = 0;
     double conv_s = 0;
     // The MTP draft block's (blk.64 + nextn.eh_proj) matrices stored wider than Q4_K (Q5_K, Q6_K, Q8_0, Q4_0, IQ4_NL;
@@ -432,8 +453,6 @@ struct MKEngine::Impl {
     int dq4_rows = 0; // rows of the copy (0: none)
     void set_draft_q4(int on);
 
-    // MK_REENC3=1: Q3_K and IQ3_S re-encoded to Q6_K at load (instead of their native layouts; A/B tests)
-    const bool reenc3 = getenv("MK_REENC3") && atoi(getenv("MK_REENC3")) != 0;
     int n_nat = 0; // Q3_K / IQ3_S tensors repacked to their native layouts
     double nat_s = 0;
     bool iq3s_grid_up = false;
@@ -464,7 +483,7 @@ struct MKEngine::Impl {
     // The GGUF tensor `name`, its bytes read in (Prefetch, MK_LOAD_IO)
     std::unique_ptr<Prefetch> pfx, pfx_mtp;
     const gguf::Tensor & tget(const std::string & name);
-    // MK_MTP_Q4 re-quantisation of one tensor's rows to Q4_K (rs_to bytes per row into out)
+    // the MTP block's re-quantisation of one tensor's rows to Q4_K (rs_to bytes per row into out)
     static void requant_q4k(const gguf::Tensor & t, uint8_t * out);
     static bool requant_type(uint32_t t) {
         return t == gguf::Q5_0 || t == gguf::Q5_K || t == gguf::Q6_K || t == gguf::Q8_0 || t == gguf::Q4_0 || t == gguf::IQ4_NL ||
@@ -472,7 +491,7 @@ struct MKEngine::Impl {
                t == gguf::IQ1_M;
     }
     // The MTP block's re-quantisation (~2.5 s of CPU on UD-Q4_K_XL) runs on a background thread from early in the load
-    // (rq_start; MK_LOAD_RQBG=0: inline); want() takes its results. Same rows, same calls, same bytes.
+    // (rq_start); want() takes its results (a tensor without one it re-quantises itself). Same rows, same calls, same bytes.
     std::map<std::string, std::vector<uint8_t>> rq_res;
     double rq_s = 0; // the background thread's own time
     struct Joiner {
@@ -487,7 +506,7 @@ struct MKEngine::Impl {
     Src want(const std::string & name, int to = -1);
 
     // ---- weight upload ----
-    // Every weight goes up through `upl` (loader.cuh Uploader: a worker thread, MK_LOAD_ASYNC=0 synchronous). Tensors the
+    // Every weight goes up through `upl` (loader.cuh Uploader: a worker thread). Tensors the
     // kernels read as stored are copied straight from the GGUF mapping; repacked ones are built in one of two reused host
     // buffer sets (hset), so the next tensor is prepared while the previous one is copied. Reusing a set changes
     // no uploaded byte (the repacks write every byte they upload).
@@ -521,10 +540,9 @@ struct MKEngine::Impl {
     int wv_n = 0;
     double wv_s = 0;
     size_t wv_relay(Mat & m, const uint8_t * w, const uint8_t * meta, size_t meta_n, uint8_t * out, uint8_t * out_meta);
-    // MK_LOAD_GPURL (default 1): the wv layout made on the device (mkl::wv_dev_launch, on the upload worker: the
-    // pre-wv bytes go to a staging buffer, a kernel writes them re-laid into the matrix's buffer); 0, or a layout / size the
-    // device path does not take: wv_relayout on the host. Same bytes either way.
-    const bool gpurl = !(getenv("MK_LOAD_GPURL") && atoi(getenv("MK_LOAD_GPURL")) == 0);
+    // The wv layout made on the device (mkl::wv_dev_launch, on the upload worker: the pre-wv bytes go to a staging buffer,
+    // a kernel writes them re-laid into the matrix's buffer); a layout / size the device path does not take: wv_relayout on
+    // the host. Same bytes either way.
     std::map<int, WvProbe> wv_probes;
     uint8_t * stg_d = nullptr;   // device staging (cudaMalloc, freed after the weights)
     size_t stg_cap = 0;
@@ -551,7 +569,7 @@ struct MKEngine::Impl {
     // (block_count NLA), the same vocabulary; every tensor of the block present (shapes: up_mat / up_f32 as they load)
     void check_mtp_file(const gguf::File & m, const std::string & mp) const;
     // the state-file identity of a file: real path, size, mtime, hash of its first and last 4 MiB
-    static std::string file_ident(const std::string & p, const gguf::File & f);
+    static std::string file_ident(const std::string & p, const gguf::File & f, unsigned long long mh_released = 0); // (f released: mh_released is its edge hash, model_mh)
 
     Impl(const std::string & path, int ctx_, int ndraft_, const std::string & draft_vocab, int kv_mode_, const std::string & mtp_);
 
@@ -613,6 +631,7 @@ struct MKEngine::Impl {
     std::atomic<int> pf_cancel{0};
     bool pf_cancelled = false;
     int pf_stop = 0; // (the position it stopped at)
+    bool pf_dirty = false; // MKEngine::prefill has begun to change the sequence's state (its error handler reads it)
     // MKEngine::prefill_progress (read from any thread): the batched part of the running prefill() covers positions
     // pf_from .. pf_to - 1; pf_run moves pf_pos past each chunk once the GPU finished it. Host counters only.
     std::atomic<int> pf_from{0}, pf_to{0}, pf_pos{0};
@@ -622,20 +641,20 @@ struct MKEngine::Impl {
     void pf_init();
     int pf_cap_req() const;                   // tokens per prefill chunk as requested (MK_PF_CAP), before pf_init's ring clamp
     int pf_cap_eff(bool ring_ck, int kvrc) const; // after it: what pf_init allocates for (and the fit check counts)
-    void pf_kernel_attrs();                   // the prefill GEMMs' attributes (pf_init; MK_RESERVE_EARLY: before the KV cache too)
-    size_t pf_scratch_bytes(int cap, bool ex); // the device bytes pf_init's scratch takes (MK_RESERVE_EARLY's fit check)
+    void pf_kernel_attrs();                   // the prefill GEMMs' attributes (pf_init; before the KV cache too)
+    size_t pf_scratch_bytes(int cap, bool ex); // the device bytes pf_init's scratch takes (the KV fit check)
 
     // causal attention of the chunk's T queries (positions n ..) over the cache of attention slot `slot` -> y2
     int a2_slots = 0;
     size_t y1_floats = 0; // hp.y1 in floats (pf_init: cap x FF, or cap x VD in MK_EXACT mode with every gate / up fused)
     size_t y0_floats = 0; // hp.y0 in floats (pf_init: cap x FF, or cap x QG with every gate / up fused)
     // the slot's main buffer holds K q6 / V q5 (the D / D-prime presets) or K q5 / V q5 (preset F, K rotated or not):
-    // pk_attn8's compile-time-format instantiations
+    // pk_attn9's compile-time-format instantiations
     bool kv_k6v5(int slot) const { return hb.kvb[0][slot] == 6 && hb.kvb[1][slot] == 5; }
     bool kv_k5v5(int slot) const { return hb.kvb[0][slot] == 5 && hb.kvb[1][slot] == 5; }
-    bool attn_old = false, attn_split = true, attn_pv16 = true;
+    bool attn_split = true; // a2_plan's tail split (MK_EXACT: off, the attention runs unsplit)
     int attn_s8 = 1;
-    // MK_EXACT: key tiles per absolute attention segment (pk_attn8 EXA). 4096 positions (long-context prefills, fresh or
+    // MK_EXACT: key tiles per absolute attention segment (pk_attn9 EXA). 4096 positions (long-context prefills, fresh or
     // after a restore, are faster than with 8192 or 16384)
     int ex_segt = 128;
     // EXA partials, two buffers: y1 (k, v of the layer, dead after pk_attn_prep) as for a2_plan, then xh (the attention
@@ -648,7 +667,7 @@ struct MKEngine::Impl {
     std::pair<size_t, size_t> ex_cap(bool pieces) const { // (partial slots)
         return {(pieces ? (size_t) hp.cap * FF / 2 : y1_floats) / A2_PART, (size_t) hp.cap * D / A2_PART};
     }
-    // MK_EXACT work split (pk_attn8 EXA): numerically free (every split gives the same rows), so this only balances.
+    // MK_EXACT work split (pk_attn9 EXA): numerically free (every split gives the same rows), so this only balances.
     // The last N - nfull items (blockIdx order) are split into a head unit (segments 0 .. h - 1, folded in registers ->
     // partial slot 0) and single-segment units (segment h + u - 1 -> slot u), launched interleaved (every head, then
     // every item's segment h, ..) so that the CTA scheduler fills the tail evenly; S = 1 + (most segments of a split item)
@@ -699,8 +718,8 @@ struct MKEngine::Impl {
     // y[t][row] (+)= W x_t for the first ntok fp16 rows of xh (token offset t0), on stream st
     void gemm(const Mat & m, int ntok, float * y, int ldy, int mode, int t0 = 0, const __half * xin = nullptr, cudaStream_t st = 0);
     // pf_fork (MK_PFX bit 1 clear): a layer's independent GEMMs run side by side, so their CTAs share one partial last wave
-    // instead of one each (DN: gate on pf_s2 next to qkv; attention: k on pf_s2 and v on pf_s3 next to q; joined by
-    // pf_e1 / pf_e2 before their outputs are read). Launch placement only: the same kernels on the same data.
+    // instead of one each (DN: gate on pf_s2 next to qkv; attention: v on pf_s2 next to k and q; joined by pf_e1 /
+    // pf_e2 before their outputs are read). Launch placement only: the same kernels on the same data.
     int pfx_bits = 0;
     bool pf_fork = false;
     cudaStream_t pf_s3 = nullptr;
@@ -712,12 +731,11 @@ struct MKEngine::Impl {
     void gemm_glu(const Mat & g, const Mat & u, int ntok);
     // V2: a gate / up pair of different types (or layouts) as one mixed-type fused launch, pf::mmh<TG, true, NB, LG, TU, LU>
     // (warps 0-3 gate rows, 4-7 up rows, each half its own type): the same products, sums and silu * up as the two GEMMs +
-    // pk_glu, so bit-identical, without the fp32 y0 / y1 round trip (y1 can then shrink, pf_init). MK_PF_GLU_MIX=0: off.
+    // pk_glu, so bit-identical, without the fp32 y0 / y1 round trip (y1 can then shrink, pf_init).
     // The pairs of UD-Q4_K_XL (gate / up; main layers are in the wv layout except Q3_K); any other pair takes the two-GEMM
     // path.
     __half * mq_x[3] = {nullptr, nullptr, nullptr}; // MACaQ prefill pre-pass scratch per stream [cap][VD]
     bool mq_on = false; // a MACaQ model (Mat::ps): the prefill pre-pass and the decode views
-    bool glu_mix_on = !(getenv("MK_PF_GLU_MIX") && atoi(getenv("MK_PF_GLU_MIX")) == 0);
     template <int TG, int LG, int TU, int LU> void mmh_attr_mix() { mkl::pf_mmh_mix_attr<TG, LG, TU, LU>(); }
     template <int TG, int LG, int TU, int LU> void mmh_launch_mix(int nrt, const pf::WMat & Wg, const pf::WMat & Wu, int ntok, const pf::Out & O) {
         mkl::pf_mmh_mix<TG, LG, TU, LU>(pf_nb(ntok, nrt), nrt, &Wg, &Wu, hp.xh, ntok, &O);
@@ -730,14 +748,14 @@ struct MKEngine::Impl {
     struct PfEv { const char * cat; cudaEvent_t a, b; };
     std::vector<PfEv> pf_ev;
     bool pf_prof = getenv("MK_PF_PROFILE") != nullptr;
-    // K8 (MK_K8 bits, read at init): 1 pk_ab on pf_s2 (after pf_e0 = the layer's pk_norm_quant; pk_dn_prep waits for
-    // pf_e1 = pk_ab), 2 pk_norm_quant1, 4 pk_dn_prep_t
-    int k8 = MK_K8_DEF;
+    // MK_K8 bit 1 (read at init): pk_ab2 on pf_s2 (after pf_e0 = the layer's pk_norm_quant1; pk_dn_prep_t waits for
+    // pf_e1 = pk_ab2)
+    bool k8_ab = false;
     cudaStream_t pf_s2 = nullptr;
     cudaEvent_t pf_e0 = nullptr, pf_e1 = nullptr;
+    // pk_norm_quant1 / pk_dn_prep_t over the chunk's T rows
     void pf_norm_quant(const float * src, const float * w, int T);
     void pf_dn_prep(int T, int n, int dl, const LayerW & W);
-    int k8_nt = MK_K8_NT; // (MK_K8_NT env: 4 or 8)
     template <class F> void pf_time(const char * cat, F f) {
         if (!pf_prof) { f(); return; }
         // MK_PF_PROFILE=2: idempotent kernels are timed alone (5 repeats, min)
@@ -787,7 +805,8 @@ struct MKEngine::Impl {
     // n0 < P <= hend, `exact` as it is (saved by a side scan), every other one moved down onto the DeltaNet scan's
     // 32-token grid from its chunk's start; ascending, without duplicates or existing checkpoints, at most stg_n per
     // chunk (one less with `exact`, whose side scan may need a staging slot; dropping the earliest).
-    // pins: pin requests (pin_req) to save too, never dropped; *vpin marks their positions in the result.
+    // pins: pin requests (pin_req) to save too, dropped only from a chunk that has nothing else left to drop; *vpin marks
+    // their positions in the result.
     std::vector<int> ck_positions(const std::vector<int> & cks, int exact, int n0, int hend, const std::vector<int> & pins = {},
                                   std::vector<char> * vpin = nullptr);
 
@@ -827,7 +846,8 @@ struct MKEngine::Impl {
     void st_name(const std::vector<int> & head, std::string & path, std::string & key);
     // the device regions of the state after a batched prefill of 0 .. hend - 1 (pointer, bytes), in file order
     std::vector<std::pair<char *, size_t>> st_regions(int hend);
-    // file: magic "MKSTATE1" | u64 key bytes | key | u64 hend | u64 regions | u64 bytes of each region | the regions' bytes
+    // file: magic "MKSTATE2" | u64 key bytes | key | u64 hend | u64 regions | u64 bytes of each region | the regions' bytes |
+    // u64 checksum of the regions' bytes (verified before any reaches the device; written durably before the rename)
     void st_save(const std::string & path, const std::string & key, int hend);
     bool st_load(const std::string & path, const std::string & key, int hend);
     // ---- conversation state in host memory (MKEngine::side_begin / park) ----
@@ -835,7 +855,7 @@ struct MKEngine::Impl {
     // a free list (cudaHostAlloc runs at ~1 GB/s under WSL2, a first touch of pageable memory about as slow: a chunk is
     // paid for once), at most hs_budget bytes (MKEngine::store_budget; 0: no store). A Blob lays items (bytes of device or
     // host memory) end to end over its chunks; blob_get copies each item back to where it came from.
-    size_t hs_chunk = (size_t) (getenv("MK_STORE_CHUNK_MIB") ? std::max(1, atoi(getenv("MK_STORE_CHUNK_MIB"))) : 32) << 20;
+    size_t hs_chunk = (size_t) std::max(1, mkenv::env_int("MK_STORE_CHUNK_MIB", 32)) << 20;
     size_t hs_budget = 0, hs_alloc = 0;
     std::vector<char *> hs_free;
     double hs_ms = 0;      // the last side / park operation: wall time
@@ -964,6 +984,7 @@ struct MKEngine::Impl {
         int first = -1;          // the first token of the finished prefill: emitted by the next slots_step
         bool dead = false;       // a slot call on it failed (MKCudaError): state undefined until slot_begin resets it
         std::string dead_why;    // (that error, in the refusals)
+        MKStats stats;           // its decode cycles, drafted and accepted tokens (slot_stats; not swapped by lane_in)
     };
     std::vector<Lane> lanes;
     int live = -1;          // the lane whose state the Impl's members hold (-1: the engine's own sequence)
@@ -1010,6 +1031,9 @@ struct MKEngine::Impl {
     // device bytes of one lane's KV cache of lctx positions in the engine's format (MK_KV bits per slot and side, fp16 scales,
     // the MK_KV_WIN q8 rings of the sides that have one)
     size_t lane_kv_bytes(int lctx) const;
+    // the q8 KV cache's format for the console: "q8_0", or MK_KV's bits per side over the slots ("MK_KV K 5r V 5",
+    // r: rotated; several widths: "6/8"), "+ q8_0 window" with MK_KV_WIN
+    std::string kv_label() const;
     // device bytes of one lane of ctx positions (KV cache; state, rings, partials, ctl)
     size_t lane_bytes(int lctx) const;
     // MKEngine::slots_open: n lanes of lctx positions each (0: the most that fit, leaving MK_SLOT_RESERVE_MIB, default
@@ -1032,6 +1056,13 @@ struct MKEngine::Impl {
 
     void reset();
 };
+
+// n as the server's console writes numbers (120,000); printf has no portable grouping flag
+inline std::string grouped(long long n) {
+    std::string s = std::to_string(n < 0 ? 0ull - (unsigned long long) n : (unsigned long long) n); // (LLONG_MIN too)
+    for (int i = (int) s.size() - 3; i > 0; i -= 3) s.insert((size_t) i, 1, ',');
+    return n < 0 ? "-" + s : s;
+}
 
 // token ids outside the vocabulary would index host arrays and embedding rows: refused before anything changes
 inline void check_ids(const std::vector<int> & toks, size_t pos0) {

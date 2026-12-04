@@ -19,18 +19,18 @@
 
 **2026-10-29 to 10-30**
 - Native Q5_1 weights (input projections); BF16 `ssm_alpha` / `ssm_beta`; Q5_K `token_embd`.
-- `MK_TYPES` build subset; wv weight L2 prefetch (`MK_WPF`); byte-balanced DeltaNet dealing (`MK_K9`).
+- `MK_TYPES` build subset; wv weight L2 prefetch; byte-balanced DeltaNet dealing.
 - n-gram drafts (policy `ng`); default draft vocab `draft_vocab_56k.bin`.
 - Server and launchers: `--temp` / `--top-p` / `--top-k` / `--min-p` set the sampling defaults.
 
 Not verified: int8-activation quality (KLD), NVFP4 speed and quality on this build, DSpine with AI4.
 
-**Qwen3.8-27B on a single 24 GB GPU, decoding 1.8-2x faster than llama.cpp.**
+**Qwen3.8-27B on a single 24 GB GPU, decoding 1.7-2.2x faster than llama.cpp.**
 
-A CUDA engine and server built for one model. On an RTX 3090 it decodes 166 tok/s on short prompts and 116 tok/s with
+A CUDA engine and server built for one model. On an RTX 3090 it decodes 167 tok/s on short prompts and 117 tok/s with
 100k tokens of context, and fits the model's full 262k context on the card: older K / V drop to 5-6 bits (K
-Hadamard-rotated in preset F) while the newest 2,048 positions stay in a q8_0 ring, where attention puts most of its
-weight. It speaks the OpenAI, Anthropic and OpenAI Responses APIs, so coding agents and chat UIs connect to it
+Hadamard-rotated in preset F) while the newest 2,561 to 3,200 positions stay in a q8_0 ring, where attention puts most
+of its weight. It speaks the OpenAI, Anthropic and OpenAI Responses APIs, so coding agents and chat UIs connect to it
 directly.
 
 **And it's exact, bit for bit.** Greedy output is the same at 0 drafts or 7, a cached, edited or resumed conversation
@@ -40,31 +40,39 @@ and caching never change the answer ([how](#exact-output)).
 [Quick start](#quick-start) | [Benchmarks](docs/BENCHMARKS.md) | [Supported clients](docs/CLIENTS.md) |
 [Configuration](docs/CONFIGURATION.md) | [Releases](https://github.com/cutlerbenjamin1-cmd/qwen38-megakernel/releases)
 
-Built on the megakernel from [open-jet](https://github.com/L-Forster/open-jet) by Louis Forster
-([credits](#credits-and-license)).
+Built on the megakernel from Louis Forster's [open-jet](https://github.com/L-Forster/open-jet), which ships
+this engine as its own ([credits](#credits-and-license)).
+
+![The server's console decoding at 101.6k tokens of context](docs/screens/console_q8.png)
+
+![The server's console with --agents 4 at ~23k tokens of context per slot](docs/screens/console_agents.png)
+
+The server's console during the 2026-11-29 benchmark run: one request decoding at 101.6k tokens of context (top), and
+`--agents 4` with ~23k tokens of context in each slot (bottom).
 
 ## Speed
 
-Against llama.cpp's `llama-server` (b12024, tuned, q8_0 KV cache, at 4 MTP drafts, its fastest setting), same session,
-same client, prompts and model file. RTX 3090, unsloth's UD-Q4_K_XL, 120k context, release v2026.11.05 at its default 7
-drafts, with the q8_0 KV cache and with [preset F](#the-full-262k-context-on-24-gb).
+Against llama.cpp's `llama-server` (b12845, tuned, q8_0 KV cache, at 4 MTP drafts), same session, same client, prompts
+and model file. RTX 3090, unsloth's UD-Q4_K_XL, 120k context, this engine at 9205b9d with its default 7 drafts, with the
+q8_0 KV cache and with [preset F](#the-full-262k-context-on-24-gb).
 
 | | llama.cpp | qwen38-megakernel, q8_0 | qwen38-megakernel, preset F |
 |---|---|---|---|
-| greedy decode, short prompts | 87.7 tok/s | **166.5 tok/s** (1.9x) | **160.7 tok/s** (1.8x) |
-| sampled decode, thinking on | 73.2 tok/s | **146.9 tok/s** (2.0x) | **147.4 tok/s** (2.0x) |
-| decode at 38k context | 66.2 tok/s | **127.8 tok/s** (1.9x) | **111.3 tok/s** (1.7x) |
-| decode at 101.6k context | 55.2 tok/s | **116.4 tok/s** (2.1x) | **123.2 tok/s** (2.2x) |
-| read a 101.6k-token prompt | 95.6 s | **68.5 s** (1.4x) | **70.7 s** (1.4x) |
-| first token, short prompt | 117 ms | **61 ms** (1.9x) | **61 ms** (1.9x) |
-| edit an earlier message in an 11.7k-token chat | 302 ms | **69 ms** (4.4x) | **71 ms** (4.3x) |
-| 282 benchmark questions (GSM8K, MMLU-Pro, ARC-C, MATH-500, HumanEval, NIAH, LongBench v2) | 229 right, 2,534 s | **230 right, 1,563 s** (1.6x) | **229 right, 1,596 s** (1.6x) |
-| VRAM, idle at 120k context | 22.9 GiB | **21.2 GiB** | **19.8 GiB** |
+| greedy decode, short prompts | 96.8 tok/s | **167.0 tok/s** (1.7x) | **161.1 tok/s** (1.7x) |
+| sampled decode, thinking on | 81.6 tok/s | **147.1 tok/s** (1.8x) | **147.5 tok/s** (1.8x) |
+| decode at 38k context | 73.5 tok/s | **127.9 tok/s** (1.7x) | **111.7 tok/s** (1.5x) |
+| decode at 101.6k context | 53.7 tok/s | **117.2 tok/s** (2.2x) | **124.6 tok/s** (2.3x) |
+| read a 101.6k-token prompt | 98.2 s | **67.4 s** (1.5x) | **69.9 s** (1.4x) |
+| first token, short prompt (the server's `prompt_ms`) | 106 ms | **61 ms** (1.7x) | **62 ms** (1.7x) |
+| edit an earlier message in an 11.7k-token chat | 268 ms | **70 ms** (3.9x) | **69 ms** (3.9x) |
+| 282 benchmark questions (GSM8K, MMLU-Pro, ARC-C, MATH-500, HumanEval, NIAH, LongBench v2) | 243 right, 2,720 s | **245 right, 1,700 s** (1.6x) | **245 right, 1,751 s** (1.6x) |
+| VRAM, idle at 120k context | 22.5 GiB | **21.4 GiB** | **19.9 GiB** |
 
-With drafting off on both sides it's still 11% faster on short prompts and 45% faster at 101.6k context, so the gain
-isn't only speculation. Preset F's replies differ from q8_0's, so its decode rows aren't like-for-like. llama.cpp's
-message-edit time moves between sessions (247 ms on 2026-11-03). Token-weighted rates, the no-draft table and the
-method are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Every row is one session.
+With drafting off on both sides it's still 9% faster on short prompts and 45% faster at 101.6k context, so the gain
+isn't only speculation. Preset F's replies differ from q8_0's, so its decode rows aren't like-for-like. This llama.cpp
+decodes 11% faster on short prompts than b12024 did on 2026-11-12 and 3% slower at 101.6k. The questions give MMLU-Pro
+answers up to 4,096 tokens (1,024 in earlier runs). VRAM is the whole card, with the desktop's 0.7 GiB. Token-weighted
+rates, the no-draft table and the method are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Every row is one session.
 
 ## What you get
 
@@ -77,8 +85,8 @@ method are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Every row is one session
   switching between conversations.
 - **[OpenAI, Anthropic and Responses APIs](#works-with-your-coding-agent)**, tested with 11 coding agents and chat UIs.
 - **Images and video**, encoded on the CPU, so the encoder takes no VRAM.
-- **Several agents at once:** `--agents 4` serves 424 tok/s in total on short prompts (Q4_K_M), 360 with ~23k tokens
-  of context each, against 137 and 97 for llama.cpp's `llama-server --parallel 4` measured on 2026-11-02, sampled
+- **Several agents at once:** `--agents 4` serves 432 tok/s in total on short prompts (Q4_K_M), 368 with ~23k tokens
+  of context each, against 309 and 205 for llama.cpp b12845's `llama-server --parallel 4` in the same session, sampled
   ([parallel agents](docs/BENCHMARKS.md#parallel-agents)).
 - **Prebuilt packages** for Windows and Linux.
 - **[In active development](docs/EXPERIMENTAL.md):** the [deep pass](docs/EXPERIMENTAL.md#the-deep-pass) (up to 15 drafts per step, q8_0 KV
@@ -86,39 +94,47 @@ method are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Every row is one session
   ([`-DMK_ATT_I8=1`](docs/CONFIGURATION.md#engine--d-flags), q8_0 KV cache) and
   [L2 prefetch budgets](docs/EXPERIMENTAL.md#l2-prefetch-budgets) you can set at run time, to tune a GPU other than the
   RTX 3090. All are opt-in source builds, not in the regular packages; the L2 build also has a
-  [Windows pre-release](https://github.com/cutlerbenjamin1-cmd/qwen38-megakernel/releases/tag/v2026.11.04-l2tune).
+  [Windows pre-release](https://github.com/cutlerbenjamin1-cmd/qwen38-megakernel/releases/tag/v2026.11.04-l2tune) (the
+  code of 2026-11-04, on llama.cpp b10246).
 
 ## Quick start
 
 **Prebuilt packages** for Windows and Linux are on the
 [releases page](https://github.com/cutlerbenjamin1-cmd/qwen38-megakernel/releases), built for RTX 30-series GPUs (sm_86;
-RTX 40-series cards can run that code but are untested). Unpack one, `pip install -r requirements.txt`, download the
-model as below and run `scripts/serve.sh` or `scripts\serve.bat`. What they need:
+RTX 40-series cards can run that code but are untested). Unpack one, make the Python environment and download the
+model as below (the `.venv` and `hf download` lines) and run `scripts/serve.sh` or `scripts\serve.bat`. What they need:
 [docs/BUILDING.md](docs/BUILDING.md#prebuilt-packages).
 
 **From source on Linux or WSL2** (CUDA 13.2, llama.cpp next to this repository for its tokenizer and image library):
 
 ```sh
-git clone https://github.com/ggml-org/llama.cpp ../llama.cpp && git -C ../llama.cpp checkout b10246
-cmake -S ../llama.cpp -B ../llama.cpp/build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=ON
-cmake --build ../llama.cpp/build -j
+git clone https://github.com/ggml-org/llama.cpp ../llama.cpp && git -C ../llama.cpp checkout v1.0.0
+cmake -S ../llama.cpp -B ../llama.cpp/build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF
+cmake --build ../llama.cpp/build --target llama mtmd -j4
 make -j2                          # the served configuration: about 14 minutes, up to ~21 GiB of RAM in ptxas
-pip install -r requirements.txt
-hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.gguf --local-dir ~/models
-scripts/serve.sh                  # http://127.0.0.1:8080: 120k context, 7 drafts, exact reuse, images on
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt huggingface_hub
+.venv/bin/hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.gguf --local-dir ~/models
+MK_PYTHON=$PWD/.venv/bin/python scripts/serve.sh # http://127.0.0.1:8080: 120k context, 7 drafts, exact reuse, images on
 ```
+
+The engine needs only llama.cpp's tokenizer and image library, so a CPU-only llama.cpp is enough (a CUDA one,
+`-DGGML_CUDA=ON` and all its targets, only speeds up `tools/llama_ref`'s reference runs). The virtual environment keeps
+the server's packages off the system Python, which Ubuntu 24.04 and Debian 12 refuse to `pip install` into (on those,
+`sudo apt install python3-venv` first).
 
 **From source on Windows 10 / 11** (Visual Studio 2022 Build Tools, CUDA 13.2, CMake + Ninja, Python), in PowerShell
 from an "x64 Native Tools" prompt, then the server from cmd:
 
 ```powershell
-git clone https://github.com/ggml-org/llama.cpp ..\llama.cpp; git -C ..\llama.cpp checkout b10246
-cmake -S ..\llama.cpp -B ..\llama.cpp\build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF -DLLAMA_CURL=OFF
+git clone https://github.com/ggml-org/llama.cpp ..\llama.cpp; git -C ..\llama.cpp checkout v1.0.0
+cmake -S ..\llama.cpp -B ..\llama.cpp\build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_CUDA=OFF
 cmake --build ..\llama.cpp\build --target llama mtmd
-.\build.ps1                       # uses $env:CUDA_PATH, or -Cuda <toolkit folder>
-python -m venv .venv; .venv\Scripts\pip install -r requirements.txt
-hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.gguf --local-dir D:\models
+powershell -ExecutionPolicy Bypass -File .\build.ps1   # uses $env:CUDA_PATH, or -Cuda <toolkit folder>
+python -m venv .venv; .venv\Scripts\pip install -r requirements.txt huggingface_hub
+.venv\Scripts\hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.gguf --local-dir D:\models
 ```
+
+(`-ExecutionPolicy Bypass`: Windows' default execution policy refuses to run a script such as `build.ps1`.)
 
 ```bat
 set MK_MODEL=D:\models\Qwen3.8-27B-UD-Q4_K_XL.gguf
@@ -126,11 +142,18 @@ set MK_PYTHON=%CD%\.venv\Scripts\python.exe
 scripts\serve.bat
 ```
 
-Then ask it something:
+Then ask it something (a Linux or WSL2 shell):
 
 ```sh
 curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
   "messages": [{"role": "user", "content": "Write quicksort in C."}], "max_tokens": 512}'
+```
+
+or in PowerShell:
+
+```powershell
+(Invoke-RestMethod http://127.0.0.1:8080/v1/chat/completions -Method Post -ContentType application/json -Body '{
+  "messages": [{"role": "user", "content": "Write quicksort in C."}], "max_tokens": 512}').choices[0].message.content
 ```
 
 The launchers take the port and the context size as arguments (`scripts/serve.sh 8080 64000`) and everything else from
@@ -147,7 +170,7 @@ the output. All 282 of its answers are the same at 7 drafts as with none:
 
 - **Drafting never changes the answer.** Greedy token ids are identical at 0, 4 and 7 drafts, over about 2,000 tokens of
   output and under every draft policy. Sampled output keeps the distribution of sampling without drafts (chi-square
-  tests of a CPU replica of the loop and a PIT test on the engine, 2026-10-17; not part of the gate).
+  tests of a CPU replica of the loop and a PIT test on the engine; not part of the gate).
 - **A cached conversation answers like a fresh one.** With exact reuse (the launchers' default), follow-ups, edits,
   resumed sessions and conversations restored from host memory all continue bit for bit like the same request sent
   fresh, greedy or sampled with the same seed.
@@ -176,19 +199,20 @@ Evidence and the tests behind each line: [docs/BENCHMARKS.md](docs/BENCHMARKS.md
 ## The full 262k context on 24 GB
 
 Qwen3.8-27B reads up to 262,144 tokens, but a q8_0 KV cache that long doesn't fit next to the weights on a 24 GB card.
-The low-bit presets store older K / V at 5-6 bits and keep the newest 2,048 positions at 8 bits, because that's where
-attention puts most of its weight and where low-bit storage costs accuracy.
+The low-bit presets store older K / V at 5-6 bits and keep the newest 2,561 to 3,200 positions at 8 bits
+(`MK_KV_WIN=2048`, rounded up to the attention's 640-position tiles), because that's where attention puts most of its
+weight and where low-bit storage costs accuracy.
 
 | | q8_0 (default) | preset D | preset F |
 |---|---|---|---|
-| K / V bits (newest 2k positions at 8) | 8 / 8 | 6 / 5 | 5, rotated / 5 |
-| VRAM, idle server at 120k context | 21.2 GiB | 20.1 GiB | 19.8 GiB |
+| K / V bits (newest 2.5k-3.2k positions at 8) | 8 / 8 | 6 / 5 | 5, rotated / 5 |
+| VRAM, idle server at 120k context (a 2026-11-06 session; the speed table's is of 2026-11-29) | 21.2 GiB | 20.1 GiB | 19.8 GiB |
 | full 262,144-token context on 24 GB | no | yes | yes |
 | KL against llama.cpp at 32k / 100k context | 0.00219 / 0.00217 | 0.00236 / 0.00226 | 0.00242 / 0.00218 |
-| 282 benchmark questions | 230 right | 230 right | 229 right |
-| read a 101.6k-token prompt | 68.5 s | 71.1 s | 70.7 s |
+| 282 benchmark questions (2026-11-06, MMLU-Pro answers capped at 1,024 tokens) | 230 right | 230 right | 229 right |
+| read a 101.6k-token prompt (2026-11-06) | 68.5 s | 71.1 s | 70.7 s |
 
-At the full context, preset F reads a 260,896-token prompt in about 4.6 minutes and decodes at that depth at 78 tok/s,
+At the full context, preset F reads a 260,896-token prompt in about 4.6 minutes and decodes at that depth at 79 tok/s,
 and 4 of 4 needle-in-a-haystack questions came back right. A conversation shorter than the window never leaves 8 bits, so
 preset D's output there is q8_0's.
 
@@ -208,9 +232,9 @@ same request sent fresh would.
 
 | prompt time | llama.cpp | qwen38-megakernel |
 |---|---|---|
-| follow-up turn in an 11.8k-token chat | 248 ms | **169 ms** |
-| edit an earlier message in an 11.7k-token chat | 302 ms | **69 ms** |
-| edit the end of a 9.1k-token system prompt | 882 ms | **82 ms** |
+| follow-up turn in an 11.8k-token chat | 209 ms | **169 ms** |
+| edit an earlier message in an 11.7k-token chat | 268 ms | **70 ms** |
+| edit the end of a 9.1k-token system prompt | 891 ms | **82 ms** |
 
 - **Follow-ups and edits** resume from DeltaNet checkpoints, one at every message start and every 4,096 tokens. The
   follow-up turn re-reads the previous reply, which is what keeps it exact.
@@ -218,7 +242,7 @@ same request sent fresh would.
   Claude Code session starts with 8,288 of its 11,850 prompt tokens already cached, a new Codex CLI session with 8,672
   of 8,847.
 - **Several conversations** take turns: the inactive ones are parked in host memory. A 120k-token conversation comes
-  back in 0.18 s instead of the 98 s it took to read it again (2026-10-19).
+  back in 0.18 s instead of the 98 s it takes to read it again (2026-10-19).
 - **Title, tag and summary requests** run beside the session (side requests) instead of throwing its cache away.
 
 How it works and how to size it: [docs/SERVER.md](docs/SERVER.md#the-conversation-cache).
@@ -269,7 +293,7 @@ The full tour: [docs/ENGINE.md](docs/ENGINE.md).
 - **CUDA 13.2** (older 12.x versions are untested), Linux, WSL2 or Windows 10 / 11 x64.
 - **RAM:** ~22 GiB free to compile the served configuration. At run time, page-locked host memory for parked
   conversations up to `MK_PARK_MIB` (8 GiB by default, allocated as needed).
-- **llama.cpp b10246** next to this repository, **Python 3.10+** with jinja2, an x86-64 CPU with AVX2 + FMA for the
+- **llama.cpp v1.0.0** (b12359) next to this repository, **Python 3.10+** with jinja2 3.1.6+, an x86-64 CPU with AVX2 + FMA for the
   fast image encoder, and ffmpeg for video (optional).
 
 Details: [docs/BUILDING.md](docs/BUILDING.md#requirements).
@@ -287,13 +311,9 @@ Details: [docs/BUILDING.md](docs/BUILDING.md#requirements).
 
 ## Credits and license
 
-This engine started as the megakernel of [open-jet](https://github.com/L-Forster/open-jet) by Louis Forster
-(L-Forster), who wrote its design and first version (the first commits of this history, 4d92fd2 to 0f40d41): the
-persistent kernel that runs a whole speculative decode cycle in one launch, MTP drafting with on-device verification
-(greedy and exact speculative sampling), the batched tensor-core prefill, the Q4_K_M weight kernels, the draft
-vocabulary, the C API, CLI and OpenAI-compatible server with prefix reuse, the benchmark scripts, and the accuracy
-method used above (`tools/llama_ref`: KL against llama.cpp's token-by-token distributions, with llama.cpp's batched run
-for scale). Evan Light contributed the load-time tensor-type check and the server warm-up (open-jet PRs #14 and #16).
+This engine began as the megakernel of [open-jet](https://github.com/L-Forster/open-jet), designed and first written by
+Louis Forster, and was developed further here. Open-jet adopted it back as its engine in
+[c20bf9e](https://github.com/L-Forster/open-jet/commit/c20bf9e49b13fc90dc0bbbb42a5389f22fe742c2) (November 2026).
 
 This repository is open-jet's `megakernel/` directory, split out with its history from our fork's
 [`qwen38-perf`](https://github.com/cutlerbenjamin1-cmd/open-jet/tree/qwen38-perf) branch, and development continues

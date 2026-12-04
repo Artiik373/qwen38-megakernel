@@ -7,11 +7,11 @@ void MKEngine::Impl::ck_alloc() {
     const char * cd = getenv("MK_CK_DEVICE");
     ck_dev = cd && cd[0] == '1';
     int nslots = 8;
-    if (const char * e = getenv("MK_CK_SLOTS")) nslots = std::max(1, std::min(64, atoi(e)));
+    if (const auto e = mkenv::opt_int("MK_CK_SLOTS")) nslots = std::max(1, std::min(64, *e));
     const size_t nf = CK_NS + CK_NC + CK_NH;
     for (int i = 0; i < (ck_dev ? 1 : nslots); i++) {
         CkSlot s;
-        if (!ck_dev && cudaHostAlloc(&s.mem, nf * 4, cudaHostAllocMapped) != cudaSuccess) {
+        if (!ck_dev && mk_host_alloc(&s.mem, nf * 4, cudaHostAllocMapped) != cudaSuccess) {
             cudaGetLastError();
             s.mem = nullptr;
             if (i > 0) {
@@ -37,7 +37,7 @@ void MKEngine::Impl::ck_alloc() {
     for (auto & e : ck_ev_grp) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     for (auto & e : stg_ev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     // MK_EXACT (see `exact`): with MK_KV_WIN rings, each checkpoint also holds the rings as of its position
-    if (const char * e = getenv("MK_EXACT")) exact = atoi(e) != 0;
+    if (const auto e = mkenv::opt_int("MK_EXACT")) exact = *e != 0;
     if (exact && hb.kvwin > 0) {
         if (ck_dev) throw std::runtime_error("MK_EXACT with MK_KV_WIN needs host checkpoints (MK_CK_DEVICE=0)");
         for (int s = 0; s < N_ATT_SLOTS; s++)
@@ -47,7 +47,7 @@ void MKEngine::Impl::ck_alloc() {
                     ring_bytes_ck += ring_vb() + ring_sb();
                 }
         for (auto & s : ck)
-            if (cudaHostAlloc(reinterpret_cast<void **>(&s.ring), ring_bytes_ck, cudaHostAllocDefault) != cudaSuccess) {
+            if (mk_host_alloc(reinterpret_cast<void **>(&s.ring), ring_bytes_ck, cudaHostAllocDefault) != cudaSuccess) {
                 cudaGetLastError();
                 s.ring = nullptr;
                 fprintf(stderr, "[mk] warning: no pinned host memory for a checkpoint's KV window rings: its restores refill them (not exact)\n");
@@ -64,9 +64,11 @@ void MKEngine::Impl::ck_alloc() {
         ring_grp[N_ATT_SLOTS - 1] = CK_NG - 1; // MTP block: after the trunk
         for (auto & e : rs_ev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
         for (cudaEvent_t * e : {&rs_ev_pf, &rs_ev_done}) CK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
-        fprintf(stderr, "[mk] MK_EXACT: checkpoints keep the KV window rings (%.1f MiB each, pinned host)\n", ring_bytes_ck / 1048576.0);
+        if (mk_verbose())
+            fprintf(stderr, "[mk] MK_EXACT: checkpoints keep the KV window rings (%.1f MiB each, pinned host)\n", ring_bytes_ck / 1048576.0);
     }
-    if (exact) fprintf(stderr, "[mk] MK_EXACT=1: prefill rows independent of the chunking (attention unsplit, per-tile window, grid checkpoints)\n");
+    if (exact && mk_verbose())
+        fprintf(stderr, "[mk] MK_EXACT=1: prefill rows independent of the chunking (attention unsplit, per-tile window, grid checkpoints)\n");
     mem_mark(ck_dev ? "DeltaNet checkpoint" : "DeltaNet checkpoints (host)");
 }
 
@@ -75,8 +77,8 @@ void MKEngine::Impl::ck_free() {
     if (ck_sv) cudaStreamSynchronize(ck_sv);
     for (auto & s : ck) {
         if (s.ev) cudaEventDestroy(s.ev);
-        if (s.mem && !ck_dev) cudaFreeHost(s.mem);
-        if (s.ring) cudaFreeHost(s.ring);
+        if (s.mem && !ck_dev) mk_host_free(s.mem);
+        if (s.ring) mk_host_free(s.ring);
     }
     for (cudaEvent_t e : rs_ev)
         if (e) cudaEventDestroy(e);
@@ -310,7 +312,7 @@ int MKEngine::Impl::pin_count() const {
 int MKEngine::Impl::pin_slot(int P) const {
     int best = -1;
     for (int i = 0; i < (int) ck.size(); i++)
-        if (ck[i].pos > P - 32 && ck[i].pos <= P && (best < 0 || ck[i].pos > ck[best].pos)) best = i;
+        if (ck[i].pos >= 0 && ck[i].pos <= P && P - ck[i].pos < 32 && (best < 0 || ck[i].pos > ck[best].pos)) best = i;
     return best;
 }
 
@@ -336,16 +338,26 @@ std::vector<int> MKEngine::Impl::ck_assign(const std::vector<int> & want, int ke
         if (ck[i].pos >= 0) c.push_back({ck[i].pos, i, -1});
     for (int i = 0; i < (int) want.size(); i++) c.push_back({want[i], -1, i});
     std::stable_sort(c.begin(), c.end(), [](const C & a, const C & b) { return a.pos < b.pos; });
-    while (c.size() > ck.size()) {
+    constexpr int RECENT = 4;
+    const int n = (int) ck.size(), nr = std::min(RECENT, n / 2);
+    const double bound = E - (double) E / (n - nr + 1); // (positions after it: the recent part)
+    while ((int) c.size() > n) {
+        int nrec = 0;
+        for (const C & x : c) nrec += x.pos > bound;
+        const bool old_first = (int) c.size() - nrec > n - std::min(nrec, nr);
         int best = -1;
-        double bs = 1e300;
         for (int pass = 0; pass < 2 && best < 0; pass++)
-            for (int i = 0; i < (int) c.size(); i++) {
-                if (c[i].wi >= 0 ? c[i].pos == keep || (c[i].wi < (int) wpin.size() && wpin[c[i].wi]) : ck[c[i].slot].pin) continue;
-                if (!pass && c[i].slot >= 0 && (c[i].slot == ck_rs_src || c[i].slot == ck_rs_slot)) continue;
-                const double prev = i ? c[i - 1].pos : 0, next = i + 1 < (int) c.size() ? c[i + 1].pos : E;
-                const double sc = (next - prev) / std::max(1.0, E - prev);
-                if (sc < bs) bs = sc, best = i;
+            for (int t = 0; t < 2 && best < 0; t++) {
+                const bool old = old_first == (t == 0);
+                double bs = 1e300;
+                for (int i = 0; i < (int) c.size(); i++) {
+                    if ((c[i].pos <= bound) != old) continue;
+                    if (c[i].wi >= 0 ? c[i].pos == keep || (c[i].wi < (int) wpin.size() && wpin[c[i].wi]) : ck[c[i].slot].pin) continue;
+                    if (!pass && c[i].slot >= 0 && (c[i].slot == ck_rs_src || c[i].slot == ck_rs_slot)) continue;
+                    const double prev = i ? c[i - 1].pos : 0, next = i + 1 < (int) c.size() ? c[i + 1].pos : E;
+                    const double sc = old ? next - prev : (next - prev) / std::max(1.0, E - prev);
+                    if (sc < bs) bs = sc, best = i;
+                }
             }
         if (best < 0) break;
         c.erase(c.begin() + best);

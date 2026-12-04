@@ -6,8 +6,8 @@ import time
 import zlib
 
 import mk_limits
+from mk_chat import json_loads
 from mk_errors import BadRequest
-from mk_limits import DEF_TEMP, DEF_TOP_P
 
 
 # ---------------------------------------------------------------------------------------------
@@ -21,30 +21,50 @@ from mk_limits import DEF_TEMP, DEF_TOP_P
 # return only encrypted_content, so the next prompt renders the turn as it was generated
 RESP_REASONING = "mk-reasoning-1:"
 RESP_KEEPALIVE_S = 10.0  # a stream's response.in_progress events during a long prefill (clients time out idle streams)
+INFLATE_STEP = 1 << 16  # reasoning_open's zlib output (and input) per call, charged to the budget before the call
 
 
 def reasoning_seal(text):
     return RESP_REASONING + base64.b64encode(zlib.compress(text.encode(), 6)).decode()
 
 
-def reasoning_open(s, budget=None):
-    """this server's encrypted_content as text, else None; budget: [bytes left for the request], past it a BadRequest"""
+def reasoning_open(s, budget=None, hold=None):
+    """this server's encrypted_content as text, else None; budget: [bytes left for the request], past it a BadRequest;
+    hold(n): n more inflated bytes held for the request (the server's in-flight budget: it raises when that is full)"""
     if not isinstance(s, str) or not s.startswith(RESP_REASONING):
         return None
     budget = [mk_limits.REASONING_MAX_BYTES] if budget is None else budget
-    d = zlib.decompressobj()
-    try:  # (max_length budget + 1 > 0: zlib reads 0 as no limit)
-        raw = d.decompress(base64.b64decode(s[len(RESP_REASONING):], validate=True), budget[0] + 1)
-    except (binascii.Error, zlib.error, ValueError):
+    try:
+        data = memoryview(base64.b64decode(s[len(RESP_REASONING):], validate=True))
+    except (binascii.Error, ValueError):
         return None
-    if len(raw) > budget[0]:
-        raise BadRequest(f"reasoning encrypted_content: the request's reasoning inflates to more than the model's full "
-                         f"context could hold ({mk_limits.REASONING_MAX_BYTES} bytes in all)")
-    budget[0] -= len(raw)
-    if not d.eof or d.unconsumed_tail or d.unused_data:
+    # inflated in steps, each charged before zlib runs it: a stream that fails (a bad Adler-32 trailer, a corrupt block)
+    # has still spent what it inflated, so many failing items cannot each inflate up to the whole budget
+    d, raw, tail, pos = zlib.decompressobj(), [], b"", 0
+    while not d.eof:
+        if not tail:  # (input in slices too: each call copies its unconsumed tail)
+            tail, pos = data[pos:pos + INFLATE_STEP], pos + INFLATE_STEP
+        n = min(INFLATE_STEP, budget[0] + 1)  # (+ 1 > 0: zlib reads 0 as no limit)
+        budget[0] -= n
+        try:
+            piece = d.decompress(tail, n)
+        except zlib.error:
+            budget[0] = max(budget[0], 0)
+            return None
+        budget[0] += n - len(piece)
+        if budget[0] < 0:
+            raise BadRequest(f"reasoning encrypted_content: the request's reasoning inflates to more than the model's "
+                             f"full context could hold ({mk_limits.REASONING_MAX_BYTES} bytes in all)")
+        if hold and piece:
+            hold(len(piece))
+        raw.append(piece)
+        tail = d.unconsumed_tail
+        if not piece and not tail and pos >= len(data):
+            break  # (truncated)
+    if not d.eof or d.unconsumed_tail or d.unused_data or pos < len(data):
         return None
     try:
-        return raw.decode()
+        return b"".join(raw).decode()
     except UnicodeDecodeError:
         return None
 
@@ -80,10 +100,9 @@ def _resp_content(content, where):
                              "input_image)")
     if any(p["type"] == "image_url" for p in parts):
         return parts
-    text = ""
-    for p in parts:
-        text += ("\n" if text else "") + p["text"]
-    return text
+    texts = [p["text"] for p in parts]
+    first = next((i for i, s in enumerate(texts) if s), len(texts))  # (no line break before the first non-empty text)
+    return "\n".join(texts[first:])
 
 
 def responses_tools(tools, notes):
@@ -91,14 +110,15 @@ def responses_tools(tools, notes):
     function -> function; namespace -> its functions (plain names; a call to one gets its namespace back); custom
     (freeform input) -> a function with one string parameter "input"; the others (web_search, file_search, mcp, ...:
     tools the server would have to run) are dropped with a note"""
-    out, ns, custom = [], {}, set()
+    out, ns, custom, names = [], {}, set(), set()
 
     def add(t, space=None):
         name = t.get("name")
         if not isinstance(name, str) or not name:
             raise BadRequest(f"tools: a {t.get('type')} tool needs a name")
-        if any(o["function"]["name"] == name for o in out):
+        if name in names:
             raise BadRequest(f"tools: two tools are named {name!r} (namespaces are flattened)")
+        names.add(name)
         f = {"name": name, "description": str(t.get("description") or "")}
         if t.get("type") == "custom":
             fmt = t.get("format") if isinstance(t.get("format"), dict) else {}
@@ -121,6 +141,8 @@ def responses_tools(tools, notes):
         if kind in ("function", "custom"):
             add(t)
         elif kind == "namespace":
+            if t.get("tools") is not None and not isinstance(t["tools"], list):
+                raise BadRequest(f"tools: namespace {t.get('name')!r}: its tools must be an array")
             for sub in t.get("tools") or []:
                 if not isinstance(sub, dict) or sub.get("type") not in ("function", "custom"):
                     raise BadRequest(f"tools: namespace {t.get('name')!r}: function or custom tools only")
@@ -131,7 +153,7 @@ def responses_tools(tools, notes):
     return out, ns, custom
 
 
-def responses_to_chat(body, notes=None, mid_system=True):
+def responses_to_chat(body, notes=None, mid_system=True, hold=None):
     """a Responses API request as the server's chat request: (chat body, {"ns": function namespaces, "custom": custom
     tool names}: what the output items need). input: a string (one user message) or items: messages (roles user,
     assistant, system, developer -> system), reasoning (-> reasoning_content: its reasoning_text content, else this
@@ -141,7 +163,7 @@ def responses_to_chat(body, notes=None, mid_system=True):
     newlines, as Qwen's templates merge them); a later one becomes a user message in its place when the template takes
     a system message only at the start (mid_system False). Whatever would change the output and cannot be honoured is
     a BadRequest (stored state, forced tool calls, JSON output, logprobs, files). notes: gets (key, message) for what was
-    dropped or converted (the console's one-time warnings)"""
+    dropped or converted (the console's one-time warnings); hold: reasoning_open's, for the reasoning it inflates"""
     notes = [] if notes is None else notes
 
     def bad(field, why):
@@ -194,7 +216,7 @@ def responses_to_chat(body, notes=None, mid_system=True):
         elif t == "reasoning":
             parts = it.get("content") if isinstance(it.get("content"), list) else []
             texts = [str(p.get("text") or "") for p in parts if isinstance(p, dict) and p.get("type") == "reasoning_text"]
-            text = "".join(texts) if texts else reasoning_open(it.get("encrypted_content"), budget)
+            text = "".join(texts) if texts else reasoning_open(it.get("encrypted_content"), budget, hold)
             if text is None:
                 summary = it.get("summary") if isinstance(it.get("summary"), list) else []
                 text = "\n\n".join(str(p.get("text") or "") for p in summary if isinstance(p, dict))
@@ -303,7 +325,7 @@ def responses_call(call_id, name, arguments, info, status="completed"):
     key = call_id.removeprefix("call_")
     if name in info["custom"]:
         try:
-            inp = json.loads(arguments).get("input")
+            inp = json_loads(arguments).get("input")
         except (ValueError, AttributeError):
             inp = None
         return {"type": "custom_tool_call", "id": "ctc_" + key, "call_id": call_id, "name": name,
@@ -326,9 +348,9 @@ def response_object(rid, created, body, model, status, output, usage=None, error
             "model": model, "output": output, "parallel_tool_calls": body.get("parallel_tool_calls") is not False,
             "previous_response_id": None, "reasoning": {"effort": r.get("effort"), "summary": r.get("summary")},
             "service_tier": "default", "store": False,
-            "temperature": body["temperature"] if body.get("temperature") is not None else DEF_TEMP,
+            "temperature": body["temperature"] if body.get("temperature") is not None else mk_limits.DEF_TEMP,
             "text": {"format": {"type": "text"}, "verbosity": text.get("verbosity") or "medium"},
             "tool_choice": body.get("tool_choice") or "auto", "tools": body.get("tools") or [],
-            "top_p": body["top_p"] if body.get("top_p") is not None else DEF_TOP_P,
+            "top_p": body["top_p"] if body.get("top_p") is not None else mk_limits.DEF_TOP_P,
             "truncation": body.get("truncation") or "disabled", "usage": usage, "user": body.get("user"),
             "metadata": body.get("metadata") or {}}

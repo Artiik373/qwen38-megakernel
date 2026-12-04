@@ -5,9 +5,10 @@
 // One kernel launch executes an entire speculative decoding cycle:
 //   main forward over T = 1 + n_draft tokens  ->  lm_head + greedy verify on device
 //   -> MTP catch-up rows  ->  n_draft MTP draft steps.
-// Phases inside the launch are separated by a software grid barrier.  Weights stay in their
-// GGUF k-quant encodings (Q6_K / Q8_0 are re-laid-out for aligned loads, values unchanged)
-// and are streamed once per cycle with int8 dp4a dot products against q8 activations.
+// Phases inside the launch are separated by a software grid barrier.  Weights keep their GGUF
+// quantised values and are streamed once per cycle against q8 activations: the main pass's matrices
+// on a load-time layout through int8 tensor-core GEMMs (wv.cuh), the hybrid Q3_K / IQ3_S matrices
+// (all but ffn_down), the MTP block and the output head through int8 dp4a dot products.
 //
 // Gated-DeltaNet rollback after rejected drafts is done by lazy replay: the committed state
 // only ever includes surely-accepted tokens; accepted drafts are replayed from a small ring
@@ -123,11 +124,6 @@ __device__ __forceinline__ float4 ldw4f(const float * p) {
     int4 r = ldw4(p);
     return make_float4(__int_as_float(r.x), __int_as_float(r.y), __int_as_float(r.z), __int_as_float(r.w));
 }
-__device__ __forceinline__ unsigned short ldwu16(const void * p) {
-    unsigned short r;
-    asm("ld.global.nc.L1::no_allocate.u16 %0, [%1];" : "=h"(r) : "l"(p));
-    return r;
-}
 
 __device__ __forceinline__ float wsum(float v) {
 #pragma unroll
@@ -164,7 +160,7 @@ __shared__ unsigned s_bar0, s_c1b;
 #define MK_BAR_LT(v, e) ((int) ((v) - (e)) < 0)
 #define MK_EPOCH(e) ((e) + s_bar0)
 // blockIdx.x read where it is used (asm volatile: not hoisted ahead of the branch that guards it; a copy held in a register
-// across the phase calls is spilled, and reloading it put a local-memory load on the barrier's release path)
+// across the phase calls is spilled, and reloading it puts a local-memory load on the barrier's release path)
 __device__ __forceinline__ unsigned ctaid_x() {
     unsigned b;
     asm volatile("mov.u32 %0, %%ctaid.x;" : "=r"(b));
@@ -172,7 +168,7 @@ __device__ __forceinline__ unsigned ctaid_x() {
 }
 template <int V>
 __device__ __forceinline__ void gs_arrive_wait(unsigned epoch) {
-    unsigned * const bar = cB.bar; // (read once: the asm's memory clobbers made every poll re-read s_view and the view's pointer)
+    unsigned * const bar = cB.bar; // (read once: the asm's memory clobbers make each poll re-read s_view and the view's pointer)
     unsigned v;
     if constexpr (V == 0 || V == 3) {
         asm volatile("red.release.gpu.global.add.u32 [%0], 1;" ::"l"(bar) : "memory");
@@ -205,10 +201,10 @@ __device__ __forceinline__ void gs_arrive_wait(unsigned epoch) {
 }
 
 // Grid barrier: every block's writes before it are visible to every block's reads after it. Barrier k of the launch
-// completes at the count MK_EPOCH(k gridDim.x); thread 0 keeps k in shared memory (s_bar_k). (It was the callers' epoch:
-// in the out-of-line passes a reference into mk_cycle's frame, so every arrival first did two dependent local-memory
-// loads, the pointer's spill slot and then epoch, plus a store, and the profiling stamps a division.) epoch: unused (the
-// callers' signatures stay).
+// completes at the count MK_EPOCH(k gridDim.x); thread 0 keeps k in shared memory (s_bar_k), not in the callers' epoch:
+// in the out-of-line passes that is a reference into mk_cycle's frame, so every arrival would first do two dependent
+// local-memory loads, the pointer's spill slot and then epoch, plus a store, and the profiling stamps a division. epoch:
+// unused (the callers' signatures keep it).
 __device__ __forceinline__ void gsync(unsigned & /*epoch*/, int tag) {
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -306,10 +302,6 @@ __device__ __forceinline__ void q32_store(const QBuf & q, int t, int j, float v,
     }
 }
 
-#ifndef MK_Q32N
-#define MK_Q32N 1 // 1: resid_wv / resid_ck_last's K2 combine runs a batch's q32_store chains interleaved (q32_store_n)
-#endif
-#if MK_Q32N
 // q32_store(q, t0 + i, j, v[i], ss[i], true) for the N tokens i, one warp: the tokens' shuffle chains and divisions
 // interleaved, each token's ops and stores those of q32_store (dn_q32_store's form plus the ssq sum; keep the three in step)
 template <int N>
@@ -354,7 +346,6 @@ __device__ __forceinline__ void q32_store_n(const QBuf & q, int t0, int j, const
         for (int i = 0; i < N; i++) q.ssq[(t0 + i) * q.U + j] = s[i];
     }
 }
-#endif
 
 struct SX {
     int4 * xa;
@@ -377,7 +368,7 @@ __device__ __forceinline__ SX make_sx(uint8_t * /*sm*/, int U) {
 // 0; the meta split in two: the half2 scales once per unit pair below misc() (units 2m and 2m + 1 hold the two halves of
 // the same natural 32-blocks, so q32_store, the only writer of qn, gives them the same d) and the short2 chunk sums of
 // every unit above it (15 KB in all; the uint2 meta of all 16 rows, 20 KB, does not fit, and re-summing rows 8..15's
-// int8 values instead cost 64 dp4a per unit)
+// int8 values instead costs 64 dp4a per unit)
 struct SXH {
     int4 * xa;
     int4 * xb;
@@ -825,7 +816,7 @@ __device__ __forceinline__ void rows_iq4x(const uint8_t * const (&rp)[R], const 
 // IQ4_NL re-laid-out at load into 144-byte blocks of 256 weights (repack_iq4nl): the fp16 scales d of the eight
 // 32-weight blocks, then the 128 index bytes in Q4_K order (as IQ4_XS).  A weight is d * kvalues_iq4nl[index].
 // Same integer products and the same float arithmetic (accR with zero mins) as a Q8_0 re-encode of these tensors,
-// so the results are bit-identical to it at 0.53x the bytes.
+// so the results are bit-identical to it at 0.53x the bytes (no engine instance: see rows_q5k).
 template <int T, int IT, int R, int XP = 0>
 __device__ __forceinline__ void rows_iq4nl(const uint8_t * const (&rp)[R], const SX & s, float (&acc)[R][T]) {
     const int lane = threadIdx.x & 31;
@@ -1268,12 +1259,13 @@ __device__ __noinline__ void gemv_pairs(const Mat m, int lo, int hi, Out out) {
 }
 
 // Runtime dispatch on a matrix's type (uniform across the grid). Every main-layer matrix of Q4_K, Q5_K, Q8_0, IQ4_NL,
-// IQ4_XS and Q6_K is in the wv layout and the MTP block is re-quantised to Q4_K, so these read the
-// hybrid types and the MTP block only; the loader refuses any matrix they would not read. Plain switches: a capturing
-// lambda would take the address of the caller's locals and push them to local memory.
+// IQ4_XS and Q6_K is in the wv layout and the MTP block's wider types are re-quantised to Q4_K (its Q3_K / IQ3_S /
+// IQ4_XS stay as stored), so these read the hybrid types and the MTP block only; the loader refuses any matrix they
+// would not read. Plain switches: a capturing lambda would take the address of the caller's locals and push them to
+// local memory.
 // (mk_cycle's stack frame is the deepest call chain incl. the callees' spills: a spilling GEMV instantiation of any
-// type raises the local memory of the whole kernel, ~0.12 MiB per byte. A second out-of-line switch for the newer types
-// raises it, 816 -> 1232 B.)
+// type raises the local memory of the whole kernel, ~0.12 MiB per byte. A second out-of-line switch for part of the
+// types raises it, 816 -> 1232 B.)
 template <int T, int IT, class Out>
 __device__ __forceinline__ void gemv_pairs_any(const Mat & m, int lo, int hi, Out out) {
     switch (m.type) {
@@ -1313,12 +1305,6 @@ __device__ __forceinline__ void q16_store(const QBuf & q, int t, int c, float v,
         reinterpret_cast<__half *>(q.meta + gi)[part] = __float2half_rn(d);
         reinterpret_cast<short *>(q.meta + gi)[2 + part] = (short) qs;
     }
-}
-
-template <int T>
-__device__ __forceinline__ void wsum_all(float (&a)[T]) {
-#pragma unroll
-    for (int t = 0; t < T; t++) a[t] = wsum(a[t]);
 }
 
 // ------------------------------------------------------------------------------------------
@@ -1492,15 +1478,6 @@ __device__ __noinline__ void embed_row_other(int tok, float * se, uint8_t * stag
         stage_embd_bytes((size_t) tok * embd_rb<T_Q8_0>(), embd_rb<T_Q8_0>(), stage);
         for (int e = threadIdx.x; e < D; e += NT) se[e] = dequant_q80_e(stage, e);
     }
-}
-
-// token_embd row -> shared memory in one coalesced read: the table is in mapped host memory, where
-// every dependent access pays a PCIe round trip
-__device__ __forceinline__ const uint8_t * stage_embd_row(int tok, uint8_t * dst) {
-    if (threadIdx.x < EMBD_RB / 16)
-        reinterpret_cast<uint4 *>(dst)[threadIdx.x] = reinterpret_cast<const uint4 *>(cW.embd + (size_t) tok * EMBD_RB)[threadIdx.x];
-    __syncthreads();
-    return dst;
 }
 
 // token embedding rows -> x, plus quantised attn_norm input for layer 0.  Block s of row t handles the 16 units of
@@ -1815,16 +1792,6 @@ __device__ __forceinline__ void store_lane_t(float * base, int stride, int idx, 
         if (lane == t) base[t * stride + idx] = a[t];
 }
 
-// a[k][t] -> base[t * stride + idx + k]
-template <int T>
-__device__ __forceinline__ void store_pair_t(float * base, int stride, int idx, const float (&a)[2][T]) {
-    const int lane = threadIdx.x & 31;
-    const float * s_rs = misc(nullptr);
-#pragma unroll
-    for (int t = 0; t < T; t++)
-        if ((lane >> 1) == t) base[t * stride + idx + (lane & 1)] = ((lane & 1) ? a[1][t] : a[0][t]) * s_rs[t];
-}
-
 // One store functor type for every gemv_pairs call site. A lambda per site would make one gemv_pairs instance per
 // (T, type, site): ~47% of the module's PTX, and ptxas's memory grows with it (> 25 GB).
 // Rows t of base (or, ring >= 0, the conv ring rows (ring + t) % CONV_RING), scaled by
@@ -1930,14 +1897,14 @@ __device__ __noinline__ void dn_proj(const LayerW & W, int dl, int n, int dn_c, 
 // float index of state element (col, row) within a head's 128 x 128 block. The DeltaNet state of each head (64 KB,
 // logical S[col][row], col = value, row = key dim) is permuted so that a warp's float4 loads are runs of whole sectors:
 // float4 (8 w + i) 32 + 4 (col & 7) + r holds rows 32 r + 4 i .. + 3 of col (w = col >> 3; dn_core's lanes read it in
-// 64-byte runs); upstream's [col][row] gave a warp's float4 load / store 32 lines 512 B apart (50% sector efficiency).
+// 64-byte runs); upstream's [col][row] gives a warp's float4 load / store 32 lines 512 B apart (50% sector efficiency).
 // dn_core and pk_dn_scan (prefill) address it through dn_sidx; every other user copies whole layers.
 __host__ __device__ __forceinline__ int dn_sidx(int col, int row) {
     return (((col >> 3) * 256 + ((row >> 2) & 7) * 32 + (col & 7) * 4 + (row >> 5)) << 2) + (row & 3);
 }
 
-// dn_core's recurrence ops in the exact forms cicc / ptxas gave the plain expressions in every instantiation (d16w1 PTX
-// and SASS): s.x k.x + s.y k.y + s.z k.z + s.w k.w and g s + k dlt; _rn intrinsics pin them where the code is reordered
+// dn_core's recurrence ops in the exact forms cicc / ptxas give the plain expressions in every instantiation (PTX and
+// SASS): s.x k.x + s.y k.y + s.z k.z + s.w k.w and g s + k dlt; _rn intrinsics pin them where the code is reordered
 __device__ __forceinline__ float dn_dot4(const float4 & s, const float4 & k) {
     return __fmaf_rn(k.w, s.w, __fmaf_rn(k.z, s.z, __fmaf_rn(k.x, s.x, __fmul_rn(k.y, s.y))));
 }
@@ -2025,7 +1992,7 @@ __device__ __forceinline__ void dn_q32_store(const QBuf & q, const int (&t)[R], 
 
 // the gate z of head h (output norm only) into s_z: this thread's loads, then its stores. FULL (T 128 a multiple of NT:
 // every i < T 128, as tid < NT): no guards; else zr defined on both paths. A guarded load into an otherwise undefined zr
-// (ptxas: a predicated def, the register's old value live into it) kept two K5 replay-loop shuffle results live across
+// (ptxas: a predicated def, the register's old value live into it) keeps two K5 replay-loop shuffle results live across
 // k5_wait: 2 spill stores per replayed event (dn_core<8,true>: 66 MB STL per T8 launch)
 template <int T>
 __device__ __forceinline__ void dn_z(float * s_z, int h) {
@@ -2047,9 +2014,8 @@ __device__ __forceinline__ void dn_z(float * s_z, int h) {
 }
 // dn_core's new-token inputs: conv1d + silu -> s_raw (tid < 384), alpha / beta -> g / beta in s_gb (the next T), z ->
 // s_z (all); RP (K5 false) also the replayed events' g / beta (tid 448 ..). Each thread's branch issues its loads,
-// stores its z, then computes: nothing crosses from one branch to another, since every value that did in earlier
-// versions (z, then all of the branches' loads) went to local memory around the silu / softplus divisions' slow-path
-// calls
+// stores its z, then computes: nothing crosses from one branch to another, since a value that does (z, or a branch's
+// loads) goes to local memory around the silu / softplus divisions' slow-path calls
 template <int T, bool RP>
 __device__ __forceinline__ void dn_inputs(const LayerW & W, int h, int kh, int n, int np, int dn_c, const float * conv,
                                           const float * ring, float * s_raw, float * s_gb, float * s_z) {
@@ -2258,8 +2224,8 @@ __device__ __noinline__ void dn_core(const LayerW & W, int dl, int n, int dn_c, 
     if constexpr (K5) {
         // ---- gated delta rule over the new tokens' events (the replayed ones ran before the wait), pipelined:
         // step e applies event e, then forms o_e and the next event's kv from the new state together (independent dot
-        // products and shuffle chains) while the next event's k / v / g / beta load, so one event's chain no longer
-        // waits for the previous event's o reduction and loads. The commit event's state is stored between the loop's
+        // products and shuffle chains) while the next event's k / v / g / beta load, so one event's chain does not
+        // wait for the previous event's o reduction and loads. The commit event's state is stored between the loop's
         // two parts (no store in its body). Per value the plain loop's ops in its order (dn_dot4 / dn_upd4 / dn_sum2).
         const int e1 = np + T, ec = np + n_commit - 1; // (n_commit >= 1: ec in [np, e1))
         float4 kn[4]; // k (the lane's 16 rows) of the event the next step applies
@@ -2757,7 +2723,7 @@ __device__ __forceinline__ unsigned kv_spread4(unsigned x) {
 // latency instead of a load -> ALU -> store chain per row), then every lane has read its words before any lane writes (the
 // output overlaps the input).
 // SIGNED = false leaves the biased bytes n (0 .. 2^BITS - 1) in place: the fp16 consumers subtract the bias for free in
-// their magic-number conversion (aq_q8x2 / aq_q8x2p with the tile's xm / sub); the int8 IMMA consumer (pk_attn8) needs q.
+// their magic-number conversion (aq_q8x2 / aq_q8x2p with the tile's xm / sub); the int8 IMMA consumer (pk_attn9) needs q.
 template <int BITS, bool SIGNED = true>
 __device__ __forceinline__ void kv_rows_expand(uint8_t * st, int np, int r0, int rs, int ld) {
     constexpr int HB = BITS - 4;
@@ -3000,8 +2966,7 @@ __device__ __forceinline__ void rope8(float (&v)[8], int lane, int pos) {
 }
 
 // the RoPE pairs (lane & 3) * 8 .. + 7 of position pos (a q row's rc[]) as 4 16-byte loads (rows are 256-byte aligned):
-// the decode attention prologues' 8-byte loads per pair filled the LSU queue (Nsight Compute at 40k context: lg
-// throttle 68% there)
+// 8-byte loads per pair fill the LSU queue in the decode attention prologues (lg throttle 68% there at 40k context)
 __device__ __forceinline__ void rope_row(float2 (&rc)[8], int pos, int lane) {
     const float4 * tab = reinterpret_cast<const float4 *>(cB.rope + (size_t) pos * 32 + (lane & 3) * 8);
 #pragma unroll
@@ -3019,7 +2984,7 @@ __device__ __forceinline__ void load8(const float * p, float (&v)[8]) {
     v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
 }
 // load8 through the read-only (L1-cached) path, for data no phase writes (the q-norm weights: every warp of every working
-// block reads the same 1 KB at its item start, which __ldcg sent to L2 1,280 times at once at 40k)
+// block reads the same 1 KB at its item start, which __ldcg sends to L2 1,280 times at once at 40k)
 __device__ __forceinline__ void load8_ro(const float * p, float (&v)[8]) {
     const float4 a = __ldg(reinterpret_cast<const float4 *>(p));
     const float4 b = __ldg(reinterpret_cast<const float4 *>(p + 4));
@@ -3118,10 +3083,10 @@ __device__ __forceinline__ void aq_i8_s(float (&s)[MT][4], const int8_t * q8, co
 }
 
 // Split-K flash decoding over (kv head, chunk) items.  The 6*T query rows of a kv head form the
-// M dimension of tensor-core MMAs: S = Q K^T and O += P V per 64-position tile of K / V staged
+// M dimension of tensor-core MMAs: S = Q K^T and O += P V per ATP-position tile of K / V staged
 // in shared memory (fp16 operands, fp32 accumulation, online softmax).  Also writes this cycle's K/V.
 // I8 (attn_core_ti, all-q8 slots with MK_ATT_I8): int8 q rows and S = aq_i8_s from the tile's q8 stage (the fp16 K tile
-// is converted as before but not read).
+// is converted as in the fp16 form but not read).
 template <int T, bool Q8, bool I8 = false>
 __device__ __forceinline__ void attn_core_t(const LayerW & W, int slot, int n, int b0 = 0, int nw = -1) { // b0: att_rank; nw: first K / V row written
     static_assert(!I8 || Q8, "int8 Q.K^T reads the q8 stage");
@@ -3371,9 +3336,7 @@ __device__ __forceinline__ void attn_core_t(const LayerW & W, int slot, int n, i
                 const float ps = wsum(p0 + p1);
                 sP[r * LDP + lane] = __float2half_rn(p0);
                 if (TP > 32) sP[r * LDP + (lane + 32) % TP] = __float2half_rn(p1);
-#if MK_FORMAL_SYNC
                 __syncwarp(); // the warp's sM[r] reads before lane 0 rewrites it (shfl.sync orders no memory)
-#endif
                 if (lane == 0) {
                     sL[r] = sL[r] * al + ps;
                     sM[r] = mnew;
@@ -3434,7 +3397,7 @@ __device__ __forceinline__ void attn_core_t(const LayerW & W, int slot, int n, i
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Decode attention on the all-q8 cache: attn_core_t's per-row arithmetic (bit-identical partials, so also T-invariant),
-// restructured for long contexts. Microbenchmark: bench/dattn_bench.cu.
+// restructured for long contexts. Microbenchmark: bench/kvattn_bench.cu.
 // - Three-deep software pipeline with ONE block barrier per tile: interval j computes S(j) = Q K(j)^T, the online softmax
 //   of tile j - 1 and O = O * alpha + P(j - 2) V(j - 2) on specialised warps, and issues the next copies:
 //     warps 0-3   S for positions 8 w .. 8 w + 7, all row tiles (one K fragment conversion feeds the MT chains)
@@ -3448,7 +3411,7 @@ __device__ __forceinline__ void attn_core_t(const LayerW & W, int slot, int n, i
 //   only its column slot in the MMA differs.
 // - The softmax keeps attn_core_t's float operations and its butterfly sum tree (position bit 4 first, then 3 .. 0).
 // q4 MK_KV slots run the MIX instantiation (attn_core_q8m: q4 K / V fragments with q4_to_f16's values); chunks of a
-// single tile (L_ctx <= ATT_BUCKET) and MK_DATTN=0 run attn_core_t (same partials).
+// single tile (L_ctx <= ATT_BUCKET) run attn_core_t (same partials).
 
 // d * q rounded once to fp16 for the two int8 values in bytes 0 and 1 of u: 0x6400 | (q ^ 0x80) is the fp16 1152 + q,
 // minus 1152 is q exactly, and one fp16 multiply rounds the exact product (= q8_to_f16's value).
@@ -3485,8 +3448,8 @@ __device__ __forceinline__ void aq_issue(int t, uint8_t * dk, const int8_t * Kq,
         const int i = t + NTH * k;
         if (i < 2 * ATP * 17) {
             // the value chunks of K then V (chunk c of row r), then the 2 ATP rows' scale chunks (c = 16): a warp's 32 chunks
-            // are 512 contiguous bytes of one array (17 chunks per row mixed values and scales in every warp request: ncu
-            // L2 theoretical sectors 1.53 x ideal on these copies). Same destinations: the staged bytes do not change.
+            // are 512 contiguous bytes of one array (17 chunks per row would mix values and scales in every warp request:
+            // 1.53 x the ideal L2 sectors on these copies). The order does not change the staged bytes.
             const bool sc = i >= 2 * ATP * 16;
             const int s = sc ? i - 2 * ATP * 16 : i;
             const int which = sc ? s >= ATP : s >= ATP * 16, r = sc ? s % ATP : (s / 16) % ATP, c = sc ? 16 : s % 16;
@@ -3505,7 +3468,6 @@ __device__ __forceinline__ void aq_issue(int t, uint8_t * dk, const int8_t * Kq,
     }
 }
 
-#if MK_W48X
 // one async copy when c < lim: a predicate, no branch (divergent lanes through BSSY / BRA cost more than the copy)
 __device__ __forceinline__ void aqx_cp16(unsigned d, const void * s, unsigned c, unsigned lim) {
     asm volatile("{ .reg .pred p; setp.lt.u32 p, %2, %3; @p cp.async.cg.shared.global [%0], [%1], 16; }" ::"r"(d), "l"(s), "r"(c), "r"(lim) : "memory");
@@ -3545,8 +3507,8 @@ __device__ __forceinline__ void aqx_conv(float (&acc)[MTA][4][4], const uint8_t 
 }
 // S = Q K^T from the fragments above (the same MMAs in the same order: k-step ks, then row tile i). The Q loads go out AQX_LA MMAs
 // ahead in the program text: a small module keeps that, in the engine ptxas moves each load back in front of its MMA (no effect
-// measured there; the stall is ~30% of the S warps' samples at 101k). KS (MK_W48Z): k-step ks + 1's Q loads before k-step ks's MMAs,
-// two k-steps of fragments; with attn_core_w48's acc[2] relief ptxas then keeps w48m<8>'s loads a k-step ahead (wave 6, r5).
+// there; the stall is ~30% of the S warps' samples at 101k). KS: k-step ks + 1's Q loads before k-step ks's MMAs,
+// two k-steps of fragments; with attn_core_w48's acc[2] relief ptxas keeps w48m<8>'s loads a k-step ahead.
 constexpr int AQX_LA = 4;
 template <int MT, int MTA, int LDH, bool KS = false>
 __device__ __forceinline__ void aqx_mma(float (&s)[MT][4], const float (&acc)[MTA][4][4], unsigned qaddr) {
@@ -3589,9 +3551,9 @@ __device__ __forceinline__ void aqx_mma(float (&s)[MT][4], const float (&acc)[MT
         }
     }
 }
-// MK_W48Z: a row tile of acc that the S / softmax-group warps never read (attn_core_w48 MIX: acc[2]) re-zeroed at the end of their
+// a row tile of acc that the S / softmax-group warps never read (attn_core_w48 MIX: acc[2]) re-zeroed at the end of their
 // branches: its value (0 since the item start for those warps) is unchanged, its registers are dead inside the branches (with aqx_mma's
-// KS order: the S warp's Q-fragment loads a k-step ahead of their MMAs; 258k F T8 attn_core -0.8 ms in wave 6)
+// KS order: the S warp's Q-fragment loads a k-step ahead of their MMAs)
 __device__ __forceinline__ void aqx_zero(float (&a)[4][4]) {
 #pragma unroll
     for (int j = 0; j < 4; j++)
@@ -3637,33 +3599,29 @@ __device__ __forceinline__ void kvx_tile(uint8_t * st, int bits, int r0) {
 // AQX_CP the K and V copies run on the P V warps (the converting group's warp 0 holds all of the softmax there), above on the
 // converting group; up to T AQX_VH the multiplying group expands V; the P V warps expand the rest after their MMAs
 constexpr int AQX_CP = 2, AQX_VH = 2;
-#endif
 
 // MIX = false: all-q8 slots (attn_core_q8). MIX = true (attn_core_q8m): K and V of the slot each q8 or q4 .. q7 (MK_KV), the
-// low-bit tiles staged in their packed layout and expanded to int8 once in shared memory (kv_row_expand: q = n - 2^(bits-1)
-// with the scale unchanged, by warps 4 - 15 one interval before the tile is read; the K pipeline is one stage deeper for
-// it), so the MMA path is the q8 one for every tile and the partials equal attn_core_t's for every MK_KV format.
-// T >= 6 (both forms): 6 T > 32 query rows do not fit shared memory, so the items run twice, over query
-// heads 0-2 and 3-5 of each kv head (HG = 3, partial rows ho T ..); the second pass re-reads K / V (MIX: and re-expands
-// the low-bit tiles) and skips the K / V store (the first pass of the same item, in the same block, wrote those rows, the
-// MK_KV_WIN ring's q8 copies included). Per-row arithmetic is unchanged.
+// low-bit tiles staged in their packed layout and expanded once in shared memory to kv_rows_expand<_, false>'s
+// biased bytes (n = q + 2^(bits-1), the scale unchanged; which warps expand and convert which tile in which interval:
+// the MIX ring prologue below), so the MMA path is the q8 one for every tile and the partials equal attn_core_t's for
+// every MK_KV format.
+// T <= 5 (6 T <= 32 query rows: one 32-row softmax tile; attn_core runs T > 5 on attn_core_w48).
 // I8 (attn_core_q8i, all-q8 slots with MK_ATT_I8): int8 q rows (sQ's place) and S = aq_i8_s; the fp16 form's copy
-// schedule (copies issued early by the S warps measured slower).
+// schedule (copies issued early by the S warps are slower).
 template <int T, bool MIX = false, bool I8 = false>
 __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n, int b0 = 0) { // b0: att_rank
     static_assert(!(MIX && I8), "int8 Q.K^T: all-q8 slots only");
     uint8_t * const sm = smem;
-    constexpr int HG = T > 5 ? 3 : 6; // query heads per pass
-    constexpr int R = HG * T;
+    static_assert(T <= 5, "attn_core_q8_t: T <= 5 (attn_core_w48 above)");
+    constexpr int R = 6 * T;
     constexpr int MT = (R + 15) / 16; // 16-row MMA tiles of query rows
     constexpr int TP = ATP;
     constexpr int LDH = HD + 8;
     constexpr int LDP = TP + 8;
     constexpr int LDS = AQ_LDS;
-    // 4 K stages in both forms (SM_ATTN_Q8 reserves them): MIX expands K(t) in interval t - 1; all-q8 slots issue K(t)
-    // in t - 3 and wait for it at the end of t - 1, so every copy has two intervals to land (Nsight Compute, 40k
-    // context, 5-row int8 attention: the copies issued one interval ahead were late, a WARPSYNC long_sb wait before the
-    // interval barrier)
+    // 4 K stages in both forms (SM_ATTN_Q8 reserves them): MIX issues K(t) in interval t - 4; all-q8 slots issue K(t)
+    // in t - 3 and wait for it at the end of t - 1, so every copy has two intervals to land (issued one interval ahead,
+    // the copies are late at 40k context, 5-row int8 attention: a WARPSYNC long_sb wait before the interval barrier)
     constexpr int NSK = AQ_NSKM, NSV = AQ_NSV;
     static_assert(R <= 32 && TP == 32 && MT <= 2, "8 rows per softmax warp, 32-position tiles");
     const int L_ctx = n + T;
@@ -3690,7 +3648,6 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
     const int wsr = MIX ? kv_ws(L_ctx) : 0, wsm = MIX ? kv_wsm(wsr) : 0;
     const KvFmt kf = MIX ? kv_fmt(slot) : KvFmt{8, 8, 0, 0}; // per-slot formats, once per launch (kv_ring_tile per item)
 
-    for (int ho = 0; ho < 6; ho += HG) // (T <= 5: one pass, ho = 0)
     for (int item = att_rank(b0); item < NKV * nch; item += gridDim.x) {
         const int g = item / nch, c = item % nch;
         int c0, c1;
@@ -3722,7 +3679,6 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
             if (nth_tid == NT) aq_issue<NT, MIX>(t_, dk, kq, ks, tnp(tk), dv, vq, vs, tv < 0 ? -1 : tnp(tv), kb_, vb_);
             else aq_issue<NT - 128, MIX>(t_, dk, kq, ks, tnp(tk), dv, vq, vs, tv < 0 ? -1 : tnp(tv), kb_, vb_);
         };
-#if MK_W48X
         // MIX: tiles below jff are full (aqx_side; the partial last tile of a chunk: aq_issue); the first row of this (kv head, chunk) in 32 bits
         const int jff = MIX ? (c1 - c0) / TP : 0;
         const unsigned rowb = (unsigned) g * (unsigned) ctx + (unsigned) c0;
@@ -3775,7 +3731,6 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
                 aq_issue<256, true>((warp - 4) * 32 + lane, kring, vq, vs, -1, dv, vq, vs, tnp(tv), 8, vbt(tv));
             }
         };
-#endif
         auto issue012 = [&]() { // all-q8: commit groups {K(0)}, {K(1)}, {K(2), V(0)}
             issue(tid, kring, 0, vring, -1, NT);
             asm volatile("cp.async.commit_group;" ::: "memory");
@@ -3789,8 +3744,8 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
         // the q loads and land under the prologue (MIX: after the prologue)
         const bool kv0 = !MIX && c1 <= n;
         // ---- item prologue, attn_core_t's (q rows -> sQ, this cycle's K / V rows -> cache, m / l init)
-        // the q rows' loads first, then the q-norm and RoPE ones (Nsight Compute, 40k context, T5: the q loads went out
-        // last, behind those at lg throttle, and the first row's math waited on them: ~4% of attn_core_q8<5>)
+        // the q rows' loads first, then the q-norm and RoPE ones (issued last, the q loads queue behind those at lg
+        // throttle and the first row's math waits on them: ~4% of attn_core_q8<5> at 40k context)
         const float * const qb = cB.qbuf;
         float qv[2][8], qw[8];
         float2 rc[2][8];
@@ -3798,7 +3753,7 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
         for (int k2 = 0; k2 < 2; k2++) {
             if (k2 >= MT) continue;
             const int r = min(warp + 16 * k2, R - 1);
-            load8(qb + (r % T) * QG + (g * 6 + ho + r / T) * 512 + lane * 8, qv[k2]);
+            load8(qb + (r % T) * QG + (g * 6 + r / T) * 512 + lane * 8, qv[k2]);
         }
         load8_ro(W.qn + lane * 8, qw);
         constexpr bool RT1 = 16 % T == 0; // (attn_core_t's: one RoPE row per warp; k2 >= MT: rows no MMA tile reads)
@@ -3855,7 +3810,7 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
                 }
             }
         }
-        const int pn0 = max(c0, n), np = ho ? 0 : min(c1, n + T) - pn0; // (the first head-group pass stores)
+        const int pn0 = max(c0, n), np = min(c1, n + T) - pn0;
         for (int j = NW - 1 - warp; j < 2 * np; j += NW) { // attn_core_t's K / V row jobs
             const bool vr = j >= np;
             const int pp = pn0 + (vr ? j - np : j), t = pp - n;
@@ -3894,11 +3849,8 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
         __syncthreads();
 
         // ---- ring prologue: commit groups {K(0)}, {K(1)}, {K(2), V(0)} (kv0: already out); then per interval jt {K(jt + 3),
-        // V(jt + 1)}, at its end waiting for {K(jt + 1), V(jt - 1)} (cp.async.wait_group 2)
-        // (MIX: {K(0), K(1)}, {K(2), V(0)}; per interval {K(jt + 3), V(jt + 1)}, waiting for {K(jt + 2), V(jt)}, and the
-        // low-bit tiles that landed at the end of interval jt - 1, K(jt + 1) and V(jt - 1), are expanded to int8 in interval jt)
+        // V(jt + 1)}, at its end waiting for {K(jt + 1), V(jt - 1)} (cp.async.wait_group 2). MIX: its own, below
         if constexpr (MIX) {
-#if MK_W48X
             // Warp groups 0 - 3, 12 - 15: S(t) on the group of t's parity; in t + 1 the same group runs softmax(t) and converts K(t + 2)
             // (AQX_CP, AQX_VH: who else does what). K(t): issued in interval t - 4, landed by the end of t - 3, to bytes in t - 2,
             // converted to fp16 fragments in t - 1, its stage free from then on (S(t) reads the fragments in registers). V(t): issued
@@ -3911,26 +3863,14 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
             issue(tid, kring + 3 * AQ_STG, 3, vring, 0, NT);
             asm volatile("cp.async.commit_group;" ::: "memory");
             asm volatile("cp.async.wait_group 0;" ::: "memory");
-#else
-            issue(tid, kring, 0, vring, -1, NT);
-            issue(tid, kring + AQ_STG, 1, vring, -1, NT);
-            asm volatile("cp.async.commit_group;" ::: "memory");
-            issue(tid, kring + 2 * AQ_STG, 2, vring, 0, NT);
-            asm volatile("cp.async.commit_group;" ::: "memory");
-            asm volatile("cp.async.wait_group 1;" ::: "memory");
-#endif
             __syncthreads();
-            const int kb0 = kbt(0); // K(0) -> bytes now (all warps); K(1) in interval 0
-#if MK_W48X
+            const int kb0 = kbt(0); // K(0) and K(1) -> bytes now (all warps)
             const int kb1 = ntl > 1 ? kbt(1) : 8;
             if (kb1 != 8) kv_tile_expand<false>(kring + AQ_STG, kb1, TP, warp, NW, KVQ_ROW);
-#endif
             if (kb0 != 8) {
                 kv_tile_expand<false>(kring, kb0, TP, warp, NW, KVQ_ROW);
-#if MK_W48X
             }
             if (kb0 != 8 || kb1 != 8) {
-#endif
                 __syncthreads();
             }
         } else if (!kv0) {
@@ -3939,11 +3879,7 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
             __syncthreads();
         }
 
-#if MK_W48X
         constexpr int MTA = MIX ? (MT > 2 ? MT : 2) : MT; // MIX: the S / softmax groups keep their 32 B fragments here
-#else
-        constexpr int MTA = MT;
-#endif
         float acc[MTA][4][4]; // P V warps: O rows 16 i + {g8, g8 + 8}, dims 32 wn + 8 tig + jj and + 4
 #pragma unroll
         for (int i = 0; i < MTA; i++)
@@ -3952,7 +3888,6 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
 #pragma unroll
                 for (int k = 0; k < 4; k++) acc[i][j][k] = 0.f;
 
-#if MK_W48X
         if constexpr (MIX) { // (a barrier: interval 0's first copy goes into K(0)'s stage)
             if (warp < 4) {
                 const int kbj = kbt(0);
@@ -3996,10 +3931,6 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
                 }
             }
             if (!MIX && warp < 4) {
-#else
-        for (int jt = 0; jt < ntl + 2; jt++) {
-            if (warp < 4) {
-#endif
                 // ---- S(jt) = Q K(jt)^T: B = positions 8 wn + g8 (all 16 k-steps converted first), all row tiles
                 if (jt < ntl) {
                     const int wn = warp;
@@ -4018,8 +3949,7 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
                     const uint8_t * krow = kring + (jt % NSK) * AQ_STG + (8 * wn + g8) * KVQ_ROW;
                     const uint4 scv = *reinterpret_cast<const uint4 *>(krow + 256);
                     const unsigned scw[4] = {scv.x, scv.y, scv.z, scv.w};
-                    // MIX: a low-bit tile was expanded to biased bytes n = q + 2^(b-1) in interval jt - 1; its xm / sub make
-                    // the conversion below yield the same fp16 q (aq_q8x2). All-q8: the constants fold.
+                    // all-q8 slots only (MIX: aqx_conv / aqx_mma above): kbt(jt) is 8, the constants fold (aq_q8x2)
                     const int kbj = kbt(jt);
                     const unsigned kxm = kbj == 8 ? 0x8080u : 0u, ksub = aq_sub(kbj);
                     unsigned kb[HD / 16][2];
@@ -4057,11 +3987,7 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
                     }
                     }
                 }
-#if MK_W48X
             } else if (warp >= 4 && warp < 12) {
-#else
-            } else if (warp < 12) {
-#endif
                 // ---- O = O * alpha + P(jt - 2) V(jt - 2): B = dims 32 wn + 4 g8 + jj of n8 tile jj, all row tiles
                 if (jt >= 2) {
                     const int wn = warp - 4, jp = jt - 2, b = jp & 1;
@@ -4110,13 +4036,8 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
                         }
                     }
                 }
-#if MK_W48X
             } else if (!MIX || rC) {
                 const int sn_ = MIX ? warp & 3 : warp - 12;
-#else
-            } else {
-                const int sn_ = warp - 12;
-#endif
                 // ---- online softmax of tile jt - 1 (causal mask: row token t sees positions <= n + t); lane l4 of the
                 // row's quad holds positions l4 + 4 k
                 if (jt >= 1 && jt <= ntl && 8 * sn_ < R) {
@@ -4153,9 +4074,7 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
                     float ps = u0 + u1;
                     ps += __shfl_xor_sync(0xffffffffu, ps, 2);
                     ps += __shfl_xor_sync(0xffffffffu, ps, 1);
-#if MK_FORMAL_SYNC
                     __syncwarp(); // the quad's sM(r) reads before lane l4 == 0 rewrites it (shfl.sync orders no memory)
-#endif
                     if (r < R) {
                         __half * prow = sP + b * 32 * LDP + r * LDP;
 #pragma unroll
@@ -4170,10 +4089,10 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
             }
             // ---- copies: K(jt + 3) into the stage of K(jt - 1), V(jt + 1) into the stage of V(jt - 3) (both read in
             // interval jt - 1), issued by warps 4-15 (the S warps carry the longest MMA chains);
-            // then wait for K(jt + 1) and V(jt - 1) (MIX: K(jt + 2) and V(jt), expanded in interval jt + 1)
+            // then wait for K(jt + 1) and V(jt - 1) (all-q8; MIX: the P V warps expand K(jt + 2) and V(jt - 1)
+            // and, up to T AQX_CP, issue the copies)
             if (warp >= 4) {
                 if constexpr (MIX) {
-#if MK_W48X
                     if (warp < 12) {
                         // K(jt + 2) and V(jt - 1) -> bytes (both landed by the end of jt - 1; all TP rows: stale ones past np stay finite
                         // under zero scales)
@@ -4193,59 +4112,40 @@ __device__ __forceinline__ void attn_core_q8_t(const LayerW & W, int slot, int n
                             if (jt + 1 < ntl) issue_vp(jt + 1, vring + ((jt + 1) % NSV) * AQ_STG);
                         }
                     }
-#else
-                    // K(jt + 3) into the stage of K(jt - 1); then the
-                    // low-bit tiles that landed at the end of interval jt - 1 are expanded to bytes for interval jt + 1: K(jt + 1)
-                    // (S warps) and V(jt - 1) (P V warps), up to 3 rows per warp per call; all TP rows (rows >= np hold stale
-                    // but finite bytes under zero scales: masked S, P = 0). Their stages are not touched by any copy in flight.
-                    if (jt + 1 < ntl) issue(tid - 128, kring + ((jt + 3) % NSK) * AQ_STG, jt + 3, vring + ((jt + 1) % NSV) * AQ_STG, jt + 1, NT - 128);
-                    // row split of each tile: rows round-robin over the 12 warps 4-15
-                    int r0 = warp - 4, rs = NW - 4, r1 = TP;
-                    if (jt + 1 < ntl) {
-                        const int kb_ = kbt(jt + 1);
-                        if (kb_ != 8) kv_tile_expand<false>(kring + ((jt + 1) % NSK) * AQ_STG, kb_, r1, r0, rs, KVQ_ROW);
-                    }
-                    if (jt >= 1 && jt - 1 < ntl) {
-                        const int vb_ = vbt(jt - 1);
-                        if (vb_ != 8) kv_tile_expand<false>(vring + ((jt - 1) % NSV) * AQ_STG, vb_, r1, r0, rs, KVQ_ROW);
-                    }
-#endif
                 } else {
                     if (jt + 1 < ntl) issue(tid - 128, kring + ((jt + 3) % NSK) * AQ_STG, jt + 3, vring + ((jt + 1) % NSV) * AQ_STG, jt + 1, NT - 128);
                 }
             }
             asm volatile("cp.async.commit_group;" ::: "memory");
-#if MK_W48X
             if constexpr (MIX) { // (the copies this group issued in jt - 1: expanded in jt + 1)
                 if constexpr (T > AQX_CP) {
                     if (sg >= 0 && !rC) asm volatile("cp.async.wait_group 0;" ::: "memory");
                 }
-            } else
-#endif
-            if constexpr (MIX) asm volatile("cp.async.wait_group 1;" ::: "memory");
-            else asm volatile("cp.async.wait_group 2;" ::: "memory");
+            } else {
+                asm volatile("cp.async.wait_group 2;" ::: "memory");
+            }
             __syncthreads();
         }
         if (warp >= 4 && warp < 12) {
             const int wn = warp - 4;
             // tile j's columns 2 tig, 2 tig + 1 are dims d0 + j, d0 + j + 4: the lane's 8 dims of a row are one 32-byte
-            // sector, stored as two 16-byte words (8 scalar stores per row had the LSU queue full: lg throttle)
+            // sector, stored as two 16-byte words (8 scalar stores per row fill the LSU queue: lg throttle)
 #pragma unroll
             for (int i = 0; i < MT; i++) {
                 const int r0 = 16 * i + g8, d0 = 32 * wn + 8 * tig;
                 if (r0 < R) {
-                    float4 * o = reinterpret_cast<float4 *>(cB.apart + ((size_t) item * AR + ho * T + r0) * 256 + d0);
+                    float4 * o = reinterpret_cast<float4 *>(cB.apart + ((size_t) item * AR + r0) * 256 + d0);
                     o[0] = make_float4(acc[i][0][0], acc[i][1][0], acc[i][2][0], acc[i][3][0]);
                     o[1] = make_float4(acc[i][0][1], acc[i][1][1], acc[i][2][1], acc[i][3][1]);
                 }
                 if (r0 + 8 < R) {
-                    float4 * o = reinterpret_cast<float4 *>(cB.apart + ((size_t) item * AR + ho * T + r0 + 8) * 256 + d0);
+                    float4 * o = reinterpret_cast<float4 *>(cB.apart + ((size_t) item * AR + r0 + 8) * 256 + d0);
                     o[0] = make_float4(acc[i][0][2], acc[i][1][2], acc[i][2][2], acc[i][3][2]);
                     o[1] = make_float4(acc[i][0][3], acc[i][1][3], acc[i][2][3], acc[i][3][3]);
                 }
             }
         }
-        if (tid < R) cB.aml[item * AR + ho * T + tid] = make_float2(sM(tid), sL(tid));
+        if (tid < R) cB.aml[item * AR + tid] = make_float2(sM(tid), sL(tid));
         __syncthreads();
     }
 }
@@ -4272,60 +4172,13 @@ __device__ __noinline__ void attn_core_ti(const LayerW & W, int slot, int n, int
 }
 #endif
 
-// attn_core_w48 (MIX): P V warp wn expands dims 32 wn .. 32 wn + 31 of all 32 staged rows of a low-bit V tile in place to the
-// biased bytes n (kv_rows_expand<BITS, false>'s bytes): lane = row, its lane words 4 wn .. 4 wn + 3 and their high bits are
-// loaded first, then a named barrier of the 8 P V warps (a slice's output overlaps other slices' input), then the stores.
-template <int BITS>
-__device__ __forceinline__ void kv_slice_expand(uint8_t * st, int wn) {
-    constexpr int HB = BITS - 4;
-    const int lane = threadIdx.x & 31;
-    uint8_t * row = st + lane * KVQ_ROW;
-    const uint4 w = *reinterpret_cast<const uint4 *>(row + 16 * wn);
-    unsigned h[4] = {0u, 0u, 0u, 0u};
-    if constexpr (HB == 1) {
-        const unsigned x = *reinterpret_cast<const unsigned *>(row + 128 + 4 * wn);
-#pragma unroll
-        for (int k = 0; k < 4; k++) h[k] = (x >> (8 * k)) & 0xffu;
-    }
-    if constexpr (HB == 2) {
-        const uint2 x = *reinterpret_cast<const uint2 *>(row + 128 + 8 * wn);
-        h[0] = x.x & 0xffffu;
-        h[1] = x.x >> 16;
-        h[2] = x.y & 0xffffu;
-        h[3] = x.y >> 16;
-    }
-    if constexpr (HB == 3) {
-        const unsigned * p = reinterpret_cast<const unsigned *>(row + 128 + 12 * wn);
-        const unsigned a = p[0], b = p[1], c = p[2];
-        h[0] = a & 0xffffffu;
-        h[1] = (a >> 24) | ((b & 0xffffu) << 8);
-        h[2] = (b >> 16) | ((c & 0xffu) << 16);
-        h[3] = c >> 8;
-    }
-    asm volatile("bar.sync 1, 256;" ::: "memory");
-    const unsigned wd[4] = {w.x, w.y, w.z, w.w};
-    unsigned o[8];
-#pragma unroll
-    for (int k = 0; k < 4; k++) {
-        unsigned lo = wd[k] & 0x0f0f0f0fu, hv = (wd[k] >> 4) & 0x0f0f0f0fu;
-        if constexpr (HB > 0) {
-            lo |= kv_spread4<HB>(h[k]);
-            hv |= kv_spread4<HB>(h[k] >> (4 * HB));
-        }
-        o[2 * k] = lo;
-        o[2 * k + 1] = hv;
-    }
-    *reinterpret_cast<uint4 *>(row + 32 * wn) = make_uint4(o[0], o[1], o[2], o[3]);
-    *reinterpret_cast<uint4 *>(row + 32 * wn + 16) = make_uint4(o[4], o[5], o[6], o[7]);
-}
-
 // T >= 6: decode attention over all R = 6 T <= 48 query rows of a kv head in ONE pass, so K / V are read
-// once (attn_core_q8_t's two head-group passes read them twice). Shared memory: 48-row sQ, sS,
+// once (32-row tiles would need two passes over query heads 0-2 / 3-5, each reading them). Shared memory: 48-row sQ, sS,
 // sP, 3 K and 3 V stages (99,072 B): V(t) is issued in interval t (not t - 1), lands by the end of t + 1, read in t + 2. MIX:
-// no expansion stage; the consumers expand in place right before use: S warp wn its K rows 8 wn .. 8 wn + 7 of K(jt)
-// (kv_rows_expand, row-local), P V warp wn its dims of V(jt - 2) (kv_slice_expand), both to the biased bytes the MIX
-// conversions take (xm / sub). The softmax warps take 12 rows each (two sub-passes). Per-row arithmetic is attn_core_t's
-// (the same S / softmax / P V code per row): the partials equal attn_core_q8_t's and attn_core_t's for every format.
+// attn_core_q8_t's two warp groups in the same stages, the low-bit tiles expanded in place to the biased bytes the MIX
+// conversions take (xm / sub; the schedule: the MIX ring prologue below). The softmax warps take 12 rows each (two
+// sub-passes). Per-row arithmetic is attn_core_t's (the same S / softmax / P V code per row): the partials equal
+// attn_core_q8_t's and attn_core_t's for every format.
 constexpr int SM_ATTN_W48 = 48 * (256 + 8) * 2 + 6 * AQ_STG + 2 * 48 * AQ_LDS * 4 + 2 * 48 * (ATP + 8) * 2;
 static_assert(SM_ATTN_W48 + NW * 16 * 4 <= SM_TOTAL, "attn_core_w48 shared memory (+ the per-warp call scalars)");
 template <int T, bool MIX, bool I8 = false>
@@ -4354,7 +4207,7 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
     if ((threadIdx.x & 31) == 8) reinterpret_cast<const float **>(sm + SM_ATTN_W48)[8 * (threadIdx.x >> 5) + 4] = cB.qbuf;
     __syncwarp();
     auto w48s = [&](int i) -> int { return reinterpret_cast<volatile const int *>(sm + SM_ATTN_W48)[16 * (tid_x() >> 5) + i]; };
-    // the q buffer from the scalar block: cB is cBs[s_view], so cB.qbuf at the item start was an LDS (queued behind the
+    // the q buffer from the scalar block: cB is cBs[s_view], so cB.qbuf at the item start is an LDS (queued behind the
     // q-norm / RoPE loads) -> LDC -> the q rows' address chain
     auto w48qb = [&]() -> const float * {
         return reinterpret_cast<const float * const volatile *>(sm + SM_ATTN_W48)[8 * (tid_x() >> 5) + 4];
@@ -4399,10 +4252,10 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
         int c0, c1;
         attn_chunk(c, W48_WS, W48_CS, W48_LC, c0, c1);
         // ---- item prologue, attn_core_t's (q rows -> sQ, this cycle's K / V rows -> cache, m / l init)
-        // The three q rows' loads first, then the q-norm and RoPE ones (Nsight Compute, 40k context, T8: the q rows
-        // went out last, behind those and the cB.qbuf chain; the first row's sum waited ~3.5% of the kernel at
-        // long_sb). Every row is loaded unconditionally (r clamped; for T = 8 every r < R): a row array assigned under
-        // `r < R` was carried across the item loop in local memory (an earlier version).
+        // The three q rows' loads first, then the q-norm and RoPE ones (issued last, behind those and the cB.qbuf chain,
+        // the q rows hold the first row's sum at long_sb for ~3.5% of the kernel at 40k context, T8). Every row is loaded
+        // unconditionally (r clamped; for T = 8 every r < R): a row array assigned under `r < R` is carried across the
+        // item loop in local memory.
         float qv[3][8];
         {
             const float * const qb = w48qb();
@@ -4535,7 +4388,6 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
         asm volatile("cp.async.commit_group;" ::: "memory");
         issue(tid, kring + AQ_STG, 1, vring, -1, NT);
         asm volatile("cp.async.commit_group;" ::: "memory");
-#if MK_W48X
         // MIX: attn_core_q8_t's warp groups, in the same three K and three V stages, so one interval for a copy to land: K(t + 3)
         // goes into K(t)'s stage at the start of interval t (K(t) was converted in t - 1), V(t) into V(t - 3)'s (read in t - 1).
         // Prologue: K(0) .. K(2) landed, K(0) and K(1) -> bytes, K(0) converted.
@@ -4581,10 +4433,6 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
                 aq_issue<128, true>((warp & 3) * 32 + lane, kring, vq, vs, -1, dv, vq, vs, tnp(tv), 8, vbt(tv));
             }
         };
-#else
-        asm volatile("cp.async.wait_group 1;" ::: "memory");
-        __syncthreads();
-#endif
 
         float acc[MT][4][4]; // P V warps: O rows 16 i + {g8, g8 + 8}, dims 32 wn + 8 tig + jj and + 4
 #pragma unroll
@@ -4594,7 +4442,6 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
 #pragma unroll
                 for (int k = 0; k < 4; k++) acc[i][j][k] = 0.f;
 
-#if MK_W48X
         if constexpr (MIX) { // (a barrier: interval 0's first copy goes into K(0)'s stage)
             if (warp < 4) {
                 const int kbj = kbt(0);
@@ -4616,15 +4463,9 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
                     }
                     if (jt + 2 < ntl) {
                         const int kbx = kbt(jt + 2);
-#if MK_K6X
                         if (kbx != 8 && kbx != 6) kvx_tile<8>(kring + ((jt + 2) % NSK) * AQ_STG, kbx, 8 * (warp & 3)); // (6: the P V warps)
-#else
-                        if (kbx != 8) kvx_tile<8>(kring + ((jt + 2) % NSK) * AQ_STG, kbx, 8 * (warp & 3));
-#endif
                     }
-#if MK_W48Z
                     aqx_zero(acc[2]);
-#endif
                 } else if (sg < 0) { // V -> bytes before the P V MMAs: the S warps get the tensor pipe first, two warps share its tail
                     if (jt >= 1 && jt - 1 < ntl) {
                         const int vbx = vbt(jt - 1);
@@ -4633,11 +4474,7 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
                 } else if (jt < ntl) {
                     {
                         float s[MT][4];
-#if MK_W48Z
                         aqx_mma<MT, MT, LDH, true>(s, acc, (unsigned) __cvta_generic_to_shared(sQ + (lane & 15) * LDH + (lane >> 4) * 8));
-#else
-                        aqx_mma<MT, MT, LDH>(s, acc, (unsigned) __cvta_generic_to_shared(sQ + (lane & 15) * LDH + (lane >> 4) * 8));
-#endif
 #pragma unroll
                         for (int i = 0; i < MT; i++) {
                             float * so = sS + (jt & 1) * RP * LDS + (16 * i + g8) * LDS + 8 * (warp & 3) + 2 * tig;
@@ -4647,27 +4484,15 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
                             so[8 * LDS + 1] = s[i][3];
                         }
                     }
-#if MK_W48Z
                     aqx_zero(acc[2]);
-#endif
                 }
             }
             if (!MIX && warp < 4) {
-#else
-        for (int jt = 0; jt < ntl + 2; jt++) {
-            if (warp < 4) {
-#endif
                 // ---- S(jt) = Q K(jt)^T: B = positions 8 wn + g8 (all 16 k-steps converted first), all row tiles
                 if (jt < ntl) {
                     const int wn = warp;
                     uint8_t * kst = kring + (jt % NSK) * AQ_STG;
                     const int kbj = kbt(jt);
-                    if constexpr (MIX) { // this warp's rows of a low-bit tile -> biased bytes (row-local: no other warp reads them)
-                        if (kbj != 8) {
-                            kv_tile_expand<false>(kst, kbj, 8 * wn + 8, 8 * wn, 1, KVQ_ROW);
-                            __syncwarp();
-                        }
-                    }
                     if constexpr (I8) { // int8 Q.K^T (aq_i8_s: the S of every I8 kernel)
                         float s[MT][4];
                         aq_i8_s<MT, RP>(s, sQ8, sQs, kst, wn);
@@ -4719,28 +4544,12 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
                     }
                     }
                 }
-#if MK_W48X
             } else if (warp >= 4 && warp < 12) {
-#else
-            } else if (warp < 12) {
-#endif
                 // ---- O = O * alpha + P(jt - 2) V(jt - 2): B = dims 32 wn + 4 g8 + jj of n8 tile jj, all row tiles
                 if (jt >= 2) {
                     const int wn = warp - 4, jp = jt - 2, b = jp & 1;
                     uint8_t * vstg = vring + (jp % NSV) * AQ_STG;
                     const int vbj = vbt(jp);
-#if !MK_W48X
-                    if constexpr (MIX) { // this warp's dims of a low-bit tile -> biased bytes (block-uniform branch: named barrier)
-                        switch (vbj) {
-                        case 4: kv_slice_expand<4>(vstg, wn); break;
-                        case 5: kv_slice_expand<5>(vstg, wn); break;
-                        case 6: kv_slice_expand<6>(vstg, wn); break;
-                        case 7: kv_slice_expand<7>(vstg, wn); break;
-                        default: break;
-                        }
-                        __syncwarp();
-                    }
-#endif
 #pragma unroll
                     for (int i = 0; i < MT; i++) {
                         const float al0 = sAl(b, 16 * i + g8), al1 = sAl(b, 16 * i + g8 + 8);
@@ -4784,18 +4593,11 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
                         }
                     }
                 }
-#if MK_K6X && MK_W48X
-                if constexpr (MIX) { // MK_K6X: a 6-bit K(jt + 2) -> bytes here, not on the converting group (after the MMAs, as T <= 5)
+                if constexpr (MIX) { // a 6-bit K(jt + 2) -> bytes here, not on the converting group (after the MMAs, as T <= 5)
                     if (jt + 2 < ntl && kbt(jt + 2) == 6) kvx_rows<6, 4>(kring + ((jt + 2) % NSK) * AQ_STG, 4 * (warp - 4));
                 }
-#endif
-#if MK_W48X
             } else if (!MIX || rC) {
                 const int sn_ = MIX ? warp & 3 : warp - 12;
-#else
-            } else {
-                const int sn_ = warp - 12;
-#endif
                 // ---- online softmax of tile jt - 1 (causal mask: row token t sees positions <= n + t); lane l4 of the
                 // row's quad holds positions l4 + 4 k. Rows 8 (warp - 12) + q, then 32 + 8 (warp - 12) + q.
                 if (jt >= 1 && jt <= ntl) {
@@ -4835,9 +4637,7 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
                         float ps = u0 + u1;
                         ps += __shfl_xor_sync(0xffffffffu, ps, 2);
                         ps += __shfl_xor_sync(0xffffffffu, ps, 1);
-#if MK_FORMAL_SYNC
                         __syncwarp(); // the quad's sM(r) reads before lane l4 == 0 rewrites it (shfl.sync orders no memory)
-#endif
                         if (r < R) {
                             __half * prow = sP + b * RP * LDP + r * LDP;
 #pragma unroll
@@ -4850,20 +4650,16 @@ __device__ __forceinline__ void attn_core_w48(const LayerW & W, int slot, int n,
                         }
                     }
                 }
-#if MK_W48Z && MK_W48X
                 if constexpr (MIX) aqx_zero(acc[2]);
-#endif
             }
             // ---- copies: K(jt + 2) into the stage of K(jt - 1), V(jt) into the stage of V(jt - 3) (both read in interval
             // jt - 1), issued by warps 4-15; then wait for K(jt + 1) and V(jt - 1)
-#if MK_W48X
             if constexpr (MIX) { // attn_core_q8_t's
                 asm volatile("cp.async.commit_group;" ::: "memory");
                 if (sg >= 0) asm volatile("cp.async.wait_group 0;" ::: "memory");
                 __syncthreads();
                 continue;
             }
-#endif
             if (warp >= 4 && jt < ntl) issue(tid - 128, kring + ((jt + 2) % NSK) * AQ_STG, jt + 2, vring + (jt % NSV) * AQ_STG, jt, NT - 128);
             asm volatile("cp.async.commit_group;" ::: "memory");
             asm volatile("cp.async.wait_group 1;" ::: "memory");
@@ -4931,7 +4727,7 @@ __device__ __forceinline__ bool attn_idle(const LayerW & W, int slot, int n, int
 }
 
 // q8 cache: the pipelined kernel when a chunk has more than one tile (L_ctx > ATT_BUCKET), attn_core_t for
-// one-tile chunks (the pipeline fill does not pay there) and with MK_DATTN=0. Every choice gives the same partials.
+// one-tile chunks (the pipeline fill does not pay there). Every choice gives the same partials.
 // MK_ATT_I8 (cB.att_i8, q8 cache): all-q8 slots take the same choice in the int8 Q.K^T instances (attn_core_q8i,
 // attn_core_ti, attn_core_w48i; aq_i8_s: again the same partials in every one); other slots keep fp16 Q.
 template <int T>
@@ -4948,11 +4744,7 @@ __device__ __noinline__ void attn_core(const LayerW & W, int slot, int n, uint8_
         else if (cB.att_i8) attn_core_w48i<T>(W, slot, n, -1, b0);
 #endif
         else
-#if MK_W48X_Q8 // (all-q8 slots through the MIX form: the same partials)
-        attn_core_w48m<T>(W, slot, n, b0);
-#else
         attn_core_w48q<T>(W, slot, n, -1, b0);
-#endif
         return;
     } else if (attn_idle<T>(W, slot, n, b0)) {
         return;
@@ -4962,19 +4754,15 @@ __device__ __noinline__ void attn_core(const LayerW & W, int slot, int n, uint8_
         const bool q8 = cB.kvb[0][slot] == 8 && cB.kvb[1][slot] == 8;
 #if MK_ATT_I8
         if (q8 && cB.att_i8) { // (the I8 instances are out of line: no second inlined attn_core_t here)
-            if (cB.dattn && n + T > ATT_BUCKET) attn_core_q8i<T>(W, slot, n, b0);
+            if (n + T > ATT_BUCKET) attn_core_q8i<T>(W, slot, n, b0);
             else attn_core_ti<T>(W, slot, n, b0);
             return;
         }
 #endif
-        if (cB.dattn && n + T > ATT_BUCKET) {
+        if (n + T > ATT_BUCKET) {
             if (!q8) attn_core_q8m<T>(W, slot, n, b0);
             else
-#if MK_W48X_Q8
-            attn_core_q8m<T>(W, slot, n, b0);
-#else
             attn_core_q8<T>(W, slot, n, b0);
-#endif
         } else {
             attn_core_t<T, true>(W, slot, n, b0);
         }
@@ -4997,8 +4785,8 @@ __device__ __noinline__ void attn_combine(int n, int ws, int slot, int b0 = 0) {
     attn_dims_w(L_ctx, ws, nch, CS);
     // Four items per block and round: group q = tid / 128 (warps 4 q .. 4 q + 3) runs items 4 rank + q, + 4 gridDim.x, ..,
     // its warp wq = warp % 4 the dims d0 = 32 wq + lane and d1 = d0 + 128 (units 8 h + wq, 8 h + wq + 4). NH T = 192 items
-    // at T 8 fit one round of 82 blocks (two per block took a second round on 14 blocks: 40k T8 attn_comb 9.2 us vs 6.1
-    // on the one-round blocks). Each dim's sums, the rotation, the gate and each unit's q32_store are the old ones.
+    // at T 8 fit one round of 82 blocks (two per block take a second round on 14 blocks: 9.2 us vs 6.1 at 40k, T8).
+    // Each dim's sums, the rotation, the gate and each unit's q32_store do not depend on the grouping.
     const int tid = threadIdx.x, lane = tid & 31, wq = (tid >> 5) & 3, grp = tid >> 7, d0 = 32 * wq + lane, d1 = d0 + 128;
     // V stored rotated (MK_KV "r" on V): the head's output is rotated back (WHT, its own inverse) before the gate; the
     // group's 4 warps meet at their own named barrier 1 + grp (the groups' item counts differ)
@@ -5017,11 +4805,11 @@ __device__ __noinline__ void attn_combine(int n, int ws, int slot, int b0 = 0) {
         const float gate0 = __ldcg(pg + d0), gate1 = __ldcg(pg + d1);
         // all of an item's loads in one round trip: lane c holds chunk c's (m, l), and the nch partials go to shared memory
         // by cp.async, not to registers: this out-of-line function gets only the registers its call sites leave free, which
-        // moves between builds (earlier versions' (m, l) batches spilled at R77, their 21 register partials at R33).
+        // moves between builds ((m, l) batches in registers spill at R77, 21 register partials at R33).
         // Warp wq copies and reads only its dims d0, d1 of every chunk (16 x 16 B per chunk): a __syncwarp orders its
         // copies and reads.
-        // Same floats: M is the max of the same values (exact, order-free; its zero sign cannot change expf(x - M)), lane c
-        // evaluates chunk c's old weight expression, and the sums run over c in the old order with the old expressions.
+        // The floats of a sequential per-chunk combine: M is the max of the same values (exact, order-free; its zero sign
+        // cannot change expf(x - M)), lane c evaluates chunk c's weight, and the sums run over c in ascending order.
         const float2 * const pml = cB.aml + (size_t) g * nch * AR + r;                    // chunk c: pml[c AR]
         const float * const ppa = cB.apart + ((size_t) g * nch * AR + r) * 256 + 32 * wq; // chunk c: ppa[c AR 256]
         const float2 ml = lane < nch ? __ldcg(pml + (size_t) lane * AR) : make_float2(-INFINITY, 0.f);
@@ -5089,7 +4877,7 @@ __device__ __noinline__ void write_h_rows(const float * x, const QBuf & q, const
     __syncthreads();
 }
 // write_h_rows (ring) over the whole grid: every block computes the T row scales (block 0's sums, the same order) and
-// writes a slice of the T x D values (block 0 alone delayed its lm_head<16> rows by ~90 us)
+// writes a slice of the T x D values (block 0 alone delays its lm_head<16> rows by ~90 us)
 template <int T>
 __device__ __noinline__ void write_h_rows_g(const float * x, const QBuf & q, const float * w, float * dst_base, int pos0) {
     static_assert(T <= NW, "one warp per row");
@@ -5237,8 +5025,8 @@ __device__ __forceinline__ float pen_logit(float a, float sc, int c, float pres,
 // lm_head<16>'s (greedy) warp sums of rows [0, H) as a reduce-scatter: wsum's butterfly (offsets 16, 8, 4, 2, 1), but the
 // step at offset H keeps only the half of the rows the lane's H bit picks (packed to the front), so lanes 2j and 2j + 1
 // end with row j's sums in a[k][0]. Each kept value is wsum's (own + the partner's value of the same row: the partner
-// kept that row in every earlier step). Selects on lane bits, fixed indices: a stays in registers (lane-indexed reads of
-// a were rewritten by cicc into a dynamic index, putting a in local memory)
+// kept that row in every earlier step). Selects on lane bits, fixed indices: a stays in registers (cicc rewrites
+// lane-indexed reads of a into a dynamic index, which puts a in local memory)
 template <int H, int R>
 __device__ __forceinline__ void wsum_rows16(float (&a)[R][16]) {
     if constexpr (H == 1) {
@@ -5291,7 +5079,7 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
     }
     // H16 TOPK: the stream writes each row pair's 16 true logits (lane 2j + p: row j, vocab row r + p) as one 128 B line of
     // cB.lmscr, line k * nwarps + gwarp for the warp's k-th pair; the top-32 lists are built from those lines afterwards
-    // (kept in registers across the stream, the 16 lists spilled: ~300 MB of local loads per launch)
+    // (kept in registers across the stream, the 16 lists spill: ~300 MB of local loads per launch)
     float * scr = nullptr;
     if constexpr (H16 && TOPK) scr = cB.lmscr + (size_t) gwarp() * 32 + lane;
     float lm_m = -INFINITY, lm_s = 0.f; // LSE: running max / sum of exp (warp-uniform)
@@ -5304,16 +5092,12 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
     if constexpr (LSE) nq4 = draft ? cW.dq4_n : 0;
     // pen: the drafts tok[1..MAXD - 1] (only the first nx0 + t count for row t); H16 and the draft head (LSE): in shared
     // memory (volatile: not hoisted into 15 registers across the row loop). In registers, the conditionally assigned array
-    // went to local memory in the draft head: every call (pen or not) loaded its 15 old words after the fill, the pen
-    // loads waited on them (Nsight Compute, 8-row code prompt: ~1.3 us per draft step before the row loop, 2.5 MB of
-    // local traffic)
+    // goes to local memory in the draft head: every call (pen or not) loads its 15 old words after the fill and the pen
+    // loads wait on them (8-row code prompt: ~1.3 us per draft step before the row loop, 2.5 MB of local traffic)
     constexpr bool XS = H16 || LSE;
-#ifndef MK_LMH8
-#define MK_LMH8 1 // (default: mk_shared.cuh)
-#endif
-    // MK_LMH8 (TL = MAXT): the drafts in shared memory too, loaded into registers inside the pen block of each row pair: the
-    // MAXD - 1 registers are no longer live across the row loop (lm_head<8> spills 5 address offsets, reloaded per pair)
-    constexpr bool XR = MK_LMH8 && !XS && TL == MAXT;
+    // XR (TL = MAXT): the drafts in shared memory too, loaded into registers inside the pen block of each row pair: the
+    // MAXD - 1 registers are not live across the row loop (lm_head<8> spills 5 address offsets, reloaded per pair)
+    constexpr bool XR = !XS && TL == MAXT;
     int xt[XS || XR ? 1 : MAXD - 1];
     volatile int * const xts = reinterpret_cast<volatile int *>(m + LM_XT);
     if (pen) {
@@ -5337,7 +5121,7 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
             if (LSE && r < nq4) { // (rows come in pairs and nq4 is even)
                 rp[0] = cW.dq4 + (size_t) r * DQ4_RB;
                 rp[1] = rp[0] + DQ4_RB;
-                rows_t<TL, 5, 2, T_Q4K>(rp, dp, sx, a);
+                rows_t<TL, 5, 2, T_Q4K>(rp, dp, sx, a); // (dp unset: rows_q4k reads no scale stream)
             } else {
                 rp[0] = head.w + (size_t) p0 * head.rb;
                 rp[1] = head.w + (size_t) p1 * head.rb;
@@ -5405,13 +5189,11 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
                 a[0][0] = pen_logit(a[0][0], m[t], e0, pres, freq);
                 a[1][0] = pen_logit(a[1][0], m[t], e1, pres, freq);
             } else {
-#if MK_LMH8
                 int xr[XR ? MAXD - 1 : 1];
                 if constexpr (XR) {
 #pragma unroll
                     for (int i = 0; i < MAXD - 1; i++) xr[i] = xts[i];
                 }
-#endif
 #pragma unroll
                 for (int t = 0; t < TL; t++) {
                     int e0 = c0, e1 = c1;
@@ -5420,9 +5202,7 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
                         if (i < nx0 + t) {
                             int x;
                             if constexpr (XS) x = xts[i];
-#if MK_LMH8
                             else if constexpr (XR) x = xr[i];
-#endif
                             else x = xt[i];
                             e0 += x == p0;
                             e1 += x == p1;
@@ -5469,8 +5249,8 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
             }
         }
     }
-    if constexpr (H16 && TOPK) { // second pass over the warp's lines: the same topk_insert sequence per row as the one the
-        // stream made in the base (ascending r, vocab row r before r + 1; the rows' lists are independent), so the lists,
+    if constexpr (H16 && TOPK) { // second pass over the warp's lines: the same topk_insert sequence per row as the
+        // in-stream inserts of !H16 (ascending r, vocab row r before r + 1; the rows' lists are independent), so the lists,
         // the merges and the candidates are the same bit for bit. Only the lists are live here: no spills.
         static_assert(TL == 16, "one 128 B line = 16 rows x 2 vocab rows");
         __syncwarp(); // (the lines were written by all lanes)
@@ -5571,11 +5351,7 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
             cB.blk_lse[blockIdx.x] = make_float2(M, S);
         }
     }
-#ifndef MK_FORMAL_SYNC
-#define MK_FORMAL_SYNC 1 // (default: mk_shared.cuh)
-#endif
-#if MK_FORMAL_SYNC
-    // the ticket in the PTX model's terms (correct6 F4): the block's stores -> bar.sync -> thread 0's fence + ticket is a release
+    // the ticket in the PTX model's terms: the block's stores -> bar.sync -> thread 0's fence + ticket is a release
     // pattern for every thread's stores (causality); thread 0's ticket + fence -> bar.sync an acquire for every reading lane
     __syncthreads();
     int * s_last = reinterpret_cast<int *>(m + LM_LAST);
@@ -5587,22 +5363,13 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
     }
     __syncthreads();
     if (!s_last[0]) return false;
-#else
-    __threadfence();
-    __syncthreads();
-    int * s_last = reinterpret_cast<int *>(m + LM_LAST);
-    if (tid == 0) s_last[0] = (atomicAdd(cB.cnt, 1u) == gridDim.x - 1);
-    __syncthreads();
-    if (!s_last[0]) return false;
-    __threadfence();
-#endif
 #if MK_PROFILE
     sub_stamp(0);
 #endif
     if constexpr (LSE) { // the blocks' (max, sum of exp) -> shared memory in one parallel load; the sum stays in block order
         // On the last warp alone (warp syncs only): warp 0's argmax below runs alongside. The max and the sum stay chains in
         // block order (every lane chains the max, its loads batched ahead; lane l takes the exps of blocks l, l + 32, ..:
-        // the same operations on the same values, the sum's step the FFMA it compiled to). Was ~2.6 us serial on one thread.
+        // the same operations on the same values, the sum's step the FFMA it compiles to). Serial on one thread: ~2.6 us.
         if (warp == NW - 1) {
             float2 * const sl = reinterpret_cast<float2 *>(sm + SM_LSE);
             const int G = gridDim.x;
@@ -5651,7 +5418,7 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
                 if (lane == 0) {
                     s_tok[row] = best;
                     if (LSE) m[LM_BEST] = v;
-                    if (!draft && !(v > -INFINITY)) cB.err[0] = 1;
+                    if (!draft && !(fabsf(v) < INFINITY)) cB.err[0] = 1; // (no finite logit, or +inf: an overflow)
                 }
             }
             if (h + 1 < TL / TLL) __syncthreads(); // (the next half's chains overwrite the lists)
@@ -5675,7 +5442,7 @@ __device__ __noinline__ bool lm_head(int t0, bool draft, uint8_t * /*sm*/, int *
         if (lane == 0) {
             s_tok[warp] = (draft && cW.draft_ids) ? cW.draft_ids[ix] : ix;
             if (LSE) m[LM_BEST] = pen ? b : b * m[0];
-            if (!draft && !(b > -INFINITY)) cB.err[0] = 1;
+            if (!draft && !(fabsf(b) < INFINITY)) cB.err[0] = 1; // (no finite logit, or +inf: an overflow)
         }
     }
     if (tid == 0) *cB.cnt = 0;
@@ -5701,11 +5468,13 @@ __device__ __forceinline__ float urand(unsigned long long seed, unsigned long lo
 // independent of everything that decided its prefix: exact as is.
 
 // sampling distribution over one row's candidates (descending), llama.cpp order: top_k, top_p, min_p,
-// temperature; returns the number kept, p[0..K) normalised
+// temperature; returns the number kept, p[0..K) normalised. 0 when the best logit is not finite (an unfilled list: no
+// finite logit; +inf: an overflow): the row has no distribution and p is not written
 __device__ int cand_probs(const float2 * c, const Launch & P, float (&p)[TOPK_MAX]) {
     int K = P.top_k > 0 ? min(P.top_k, TOPK_MAX) : TOPK_MAX;
     while (K > 1 && !(c[K - 1].x > -INFINITY)) K--;
     const float mx = c[0].x;
+    if (!(fabsf(mx) < INFINITY)) return 0;
     float s = 0.f;
     for (int j = 0; j < K; j++) s += (p[j] = expf(c[j].x - mx));
     if (P.top_p < 1.0f) {
@@ -5758,10 +5527,16 @@ __device__ __forceinline__ float dq_prob(const float2 * q, int id) {
 
 // Sampled draft (single thread): q' = the sampling distribution (top_k, top_p, min_p, temp) of the draft
 // head's top logits src; writes q' to dst as (prob, token id) terminated by (0, -1) (dst may alias src) and
-// draws the draft from it with its own random stream, keyed by the draft's absolute position.
+// draws the draft from it with its own random stream, keyed by the draft's absolute position. A draft head without a
+// finite best logit proposes token 0 with q'(0) = 1: a point mass, verified as any q' (accepted with probability p(0)).
 __device__ __forceinline__ int draft_sample(const Launch & P, const float2 * src, float2 * dst, unsigned long long pos) {
     float p[TOPK_MAX];
     const int K = cand_probs(src, P, p);
+    if (K == 0) {
+        dst[0] = make_float2(1.f, __int_as_float(0));
+        dst[1] = make_float2(0.f, __int_as_float(-1));
+        return 0;
+    }
     float x = urand(P.seed ^ 0xD1B54A32D192ED03ull, pos);
     int pick = -1, last = __float_as_int(src[0].y);
     for (int j = 0; j < K; j++) {
@@ -5777,9 +5552,9 @@ __device__ __forceinline__ int draft_sample(const Launch & P, const float2 * src
     return pick >= 0 ? pick : last;
 }
 
-// draft_sample out of line, the launch's sampling fields as values (as sample_targets_ol). Inlined into the five
-// mtp_pass<R>, cicc unrolls its candidate loops and keeps the 32 p[j] in registers, ptxas spills them, and the five
-// spill blocks take disjoint slots of the stack frame (5 x 128 B above the MTP chain)
+// draft_sample out of line, the launch's sampling fields as values (as sample_targets_ol): inlined into the five
+// mtp_pass<R>, cicc would unroll its candidate loops and keep the 32 p[j] in registers, and ptxas would spill them into
+// five disjoint 128-B blocks of the stack frame above the MTP chain; out of line they spill once (128 B)
 __device__ __noinline__ int draft_sample_ol(int top_k, float temp, float top_p, float min_p, unsigned long long seed,
                                             const float2 * src, float2 * dst, unsigned long long pos) {
     Launch S{}; // (the fields draft_sample and cand_probs read)
@@ -5806,6 +5581,11 @@ __device__ __forceinline__ void sample_targets(const Launch & P, int T, int tl, 
     for (int i = 0; i < tl; i++) {
         const float2 * cd = cand + i * TOPK_MAX;
         const int K = cand_probs(cd, P, p);
+        if (K == 0) { // no finite best logit: the launch fails (the sequence is reset) and its rows get a valid token
+            cB.err[0] = 1;
+            for (int j = i; j < tl; j++) tg[j] = 0;
+            return;
+        }
         if (P.mode == MODE_DECODE && i < T - 1 && c->dsmp) {
             const int d = c->tok[i + 1];
             const float2 * q = dq + i * TOPK_MAX;
@@ -5819,8 +5599,9 @@ __device__ __forceinline__ void sample_targets(const Launch & P, int T, int tl, 
             float r[TOPK_MAX], rs = 0.f;
             for (int j = 0; j < K; j++) rs += (r[j] = fmaxf(0.f, p[j] - dq_prob(q, __float_as_int(cd[j].y))));
             const float u = urand(P.seed, 2 * (n + i) + 1);
-            if (!(rs > 0.f)) { // rounding only; the row must not return the rejected d
+            if (!(rs > 0.f)) { // rounding only; the row must not return the rejected d unless d is its only candidate
                 tg[i] = cand_draw(cd, p, K, d, u);
+                if (tg[i] == d) continue; // (p(d) = 1, rejected by rounding alone: accepted, the next row is verified)
                 return;
             }
             float x = u * rs;
@@ -5942,9 +5723,9 @@ __device__ void main_control(int mode, int last, int T, const int * tgt, bool pe
 }
 
 // The main loops' layer state lives in shared memory and is re-read after every phase call (ml_*): a value held in a
-// register across the out-of-line phase calls is spilled, and its reload after the next grid barrier went to L2 at the
-// start of every phase (Nsight Compute, an earlier version: ~140 us of long_sb per T5 launch in mk_cycle's inlined
-// loops, ~115 us per T16 launch in main_forward_d). Per warp, written by all its lanes (no cross-warp race): layer L,
+// register across the out-of-line phase calls is spilled, and its reload after the next grid barrier goes to L2 at the
+// start of every phase (~140 us of long_sb per T5 launch in mk_cycle's inlined loops, ~115 us per T16 launch in
+// main_forward_d). Per warp, written by all its lanes (no cross-warp race): layer L,
 // delta-net layer dl.
 // Per pass, written by thread 0 before the pass's first grid barrier, read after it: n, dn_c, n_commit, the pass's view.
 __shared__ volatile int s_mlw[NW][2];
@@ -5966,7 +5747,9 @@ __device__ __forceinline__ int ml_dl() { return s_mlw[threadIdx.x >> 5][1]; }
 __device__ __forceinline__ int ml_n() { return s_mlb[0]; }
 __device__ __forceinline__ int ml_dnc() { return s_mlb[1]; }
 __device__ __forceinline__ int ml_ncommit() { return s_mlb[2]; }
-__device__ __forceinline__ int ml_view() { return s_mlb[3]; }
+#if MK_MAXD > 8
+__device__ __forceinline__ int ml_view() { return s_mlb[3]; } // (main_forward_d)
+#endif
 __device__ __forceinline__ const LayerW & ml_W() { return cW.L[ml_L()]; }
 __device__ __forceinline__ const float * ml_wnext() {
     const int L = ml_L();
@@ -6017,8 +5800,8 @@ __device__ void main_forward(const Launch & P, uint8_t * /*sm*/, unsigned & epoc
         if (ml_W().attn) {
             {
                 const LayerW & W = ml_W();
-                if constexpr (WIDE) attn_proj_wv<T>(WV_LAYER_ARG(W, ml_L()), ml_L() / 4, ml_n());
-                else if (W.q.fm || W.k.fm || W.v.fm) attn_proj_wv<T>(WV_LAYER_ARG(W, ml_L()), ml_L() / 4, ml_n());
+                if constexpr (WIDE) attn_proj_wv<T>(ml_L(), ml_L() / 4, ml_n());
+                else if (W.q.fm || W.k.fm || W.v.fm) attn_proj_wv<T>(ml_L(), ml_L() / 4, ml_n());
                 else attn_proj<T>(W, ml_L() / 4, ml_n(), sm);
             }
             gsync(epoch, PH_ATTN_PROJ);
@@ -6035,8 +5818,8 @@ __device__ void main_forward(const Launch & P, uint8_t * /*sm*/, unsigned & epoc
         } else {
             {
                 const LayerW & W = ml_W();
-                if constexpr (WIDE) dn_proj_wv<T>(WV_LAYER_ARG(W, ml_L()), ml_dl(), ml_n(), ml_dnc());
-                else if (W.qkv.fm || W.gate.fm) dn_proj_wv<T>(WV_LAYER_ARG(W, ml_L()), ml_dl(), ml_n(), ml_dnc());
+                if constexpr (WIDE) dn_proj_wv<T>(ml_L(), ml_dl(), ml_n(), ml_dnc());
+                else if (W.qkv.fm || W.gate.fm) dn_proj_wv<T>(ml_L(), ml_dl(), ml_n(), ml_dnc());
                 else dn_proj<T>(W, ml_dl(), ml_n(), ml_dnc(), sm);
             }
             k5_arrive(epoch, PH_DN_PROJ); // split barrier: dn_core waits after its replay (k5_wait)
@@ -6130,8 +5913,8 @@ __device__ void main_forward(const Launch & P, uint8_t * /*sm*/, unsigned & epoc
 // lines of the rows it reads first in the next weight phase, from inside the idle phase or right before the barrier:
 // ~3-4 MB per phase, normal priority (the weight loads' evict_first lines go first), addresses inside the rows. Warps
 // 1.. only: thread 0 runs the barrier's fence right after. Hints: no value changes. (thread / block index read afresh,
-// tid_x / ctaid_x: a copy kept across the phase calls was spilled, and its reload after the barrier's L1 invalidation
-// sat on the way to the next barrier)
+// tid_x / ctaid_x: a copy kept across the phase calls is spilled, and its reload after the barrier's L1 invalidation
+// sits on the way to the next barrier)
 
 #if MK_L2_TUNE
 // the same lines as the constant build's below at the default budgets; more lines than threads 32..: a thread takes several
@@ -6199,9 +5982,9 @@ __device__ __forceinline__ void mtp_pf_resid(const Mat & m, int lines) {
     pf_l2s(m.w + (size_t) (32 * b + r) * m.rb + 128 * l);
 }
 // eh's first rows, from the M0 phase. The 4 MB go out while the M0 blocks' latency chain runs (h, token_embd, norm
-// weights, instruction fetches: ~10 serial misses behind the flood): mtp_m0 +2.2 .. 2.6 us per draft step, mtp_eh
-// -0.5 .. -0.7 us. Folding the draft passes' M0 into the previous lm_head phase (no M0 phase, so no prefetch from it)
-// measured +0.06 .. 0.09 ms per launch
+// weights, instruction fetches: ~10 serial misses behind the flood): mtp_m0 +1.0 .. 1.8 us per draft step, mtp_eh
+// -1.1 .. -2.0 us; without it the launch's min-composed time is ~0.3% longer at 30k context. Folding the draft
+// passes' M0 into the previous lm_head phase (no M0 phase, so no prefetch from it) costs +0.06 .. 0.09 ms per launch
 __device__ __forceinline__ void mtp_pf_m0eh() { mtp_pf_resid(cW.eh, MTP_PFR); }
 // row-pair phases (gemv_pairs, ffn_gu_q4k, the draft head): warp w's first pair (rows a, b), its first MTP_PFL lines of
 // each row (2880 B Q4_K rows: the first half), prefetched by thread 32 + 2 MTP_PFL w + l of the block
@@ -6259,7 +6042,7 @@ __device__ __forceinline__ void mtp_pf_embd(int tok) {
 // quantises its two units per warp (one block doing all 320 units of a row would keep the grid waiting). The h row, the
 // token_embd row (PCIe) and the units' norm weights load together; the h half (sum, norm, its unit) runs before the
 // token_embd row is staged: same values, same arithmetic in the same order.
-// Out of line: inlined, its registers (ten h loads in flight) pushed the callers' long-lived values to local memory
+// Out of line: inlined, its registers (ten h loads in flight) push the callers' long-lived values to local memory
 // (mtp_pass<1> +32 / +28 B, mtp_pass_b<4> +48 / +36 B spill st / ld: pos0 reloaded before attn_proj / core / combine).
 // Only ints and a pointer cross the call (no float value): the same arithmetic.
 static_assert(D % NT == 0 && 2 * U_D == 2 * MTP_M0_NB * NW, "mtp_m0_block: D / NT elements per thread, two units per warp");
@@ -6274,11 +6057,11 @@ __device__ __noinline__ void mtp_m0_block(int r, int s, int tok, const float * h
     float hp[D / NT];
 #pragma unroll
     for (int k = 0; k < D / NT; k++) hp[k] = hsrc ? __ldcg(hsrc + tid + k * NT) : 0.f;
-    uint4 erw = make_uint4(0u, 0u, 0u, 0u); // (stage_embd_row's load)
+    uint4 erw = make_uint4(0u, 0u, 0u, 0u); // (the Q4_K row: one coalesced read, one trip to the table)
     if (eq4 && tid < EMBD_RB / 16) erw = reinterpret_cast<const uint4 *>(cW.embd + (size_t) tok * EMBD_RB)[tid];
-    // unit j = s NW + warp + m M0_NB NW, m = 0, 1 (the former j loop's two iterations): m = 0 an embedding unit (j < U_D,
-    // s < M0_NB), m = 1 an h unit (M0_NB NW == U_D). The norm weights load with the rows (were issued after the element
-    // loop, their latency ahead of the quantisation)
+    // unit j = s NW + warp + m M0_NB NW, m = 0, 1: m = 0 an embedding unit (j < U_D, s < M0_NB), m = 1 an h unit
+    // (M0_NB NW == U_D). The norm weights load with the rows (issued after the element loop, their latency would sit
+    // ahead of the quantisation)
     float nwt[2];
 #pragma unroll
     for (int m = 0; m < 2; m++) {
@@ -6286,8 +6069,8 @@ __device__ __noinline__ void mtp_m0_block(int r, int s, int tok, const float * h
         nwt[m] = j < U_D ? cW.enorm[e] : cW.hnorm[e];
     }
     // the h half first: its sum, norm and unit need only the h row (L2), so they run while the token_embd row (mapped host
-    // memory, PCIe) is in flight. The same values in the same order: ah chains hp[k] = sh[tid + k NT] over k, as the
-    // former element loop did (ah += hv * hv), bsum over the same partials, the same expressions for rsh and v
+    // memory, PCIe) is in flight. The same values in the same order: ah chains hp[k] = sh[tid + k NT] over k ascending
+    // (ah += hv * hv), bsum over the same partials, the same expressions for rsh and v
     float ah = 0.f;
 #pragma unroll
     for (int k = 0; k < D / NT; k++) {
@@ -6300,7 +6083,7 @@ __device__ __noinline__ void mtp_m0_block(int r, int s, int tok, const float * h
         const float rsh = rsqrtf(ah / (float) D + EPS);
         q32_store(cB.qe, r, j, sh[e] * rsh * nwt[1], 0.f, false);
     }
-    if (eq4) { // stage_embd_row's store and barrier
+    if (eq4) { // the row to shared memory, then the barrier
         if (tid < EMBD_RB / 16) reinterpret_cast<uint4 *>(erow)[tid] = erw;
         __syncthreads();
     } else {
@@ -6308,7 +6091,7 @@ __device__ __noinline__ void mtp_m0_block(int r, int s, int tok, const float * h
     }
     float ae = 0.f;
 #pragma unroll
-    for (int k = 0; k < D / NT; k++) { // (element e = tid + k NT: the order of the former e loop)
+    for (int k = 0; k < D / NT; k++) { // (element e = tid + k NT, k ascending)
         const int e = tid + k * NT;
         const float v = eq4 ? dequant_q4k(erow, e) : se[e];
         se[e] = v;
@@ -6323,8 +6106,8 @@ __device__ __noinline__ void mtp_m0_block(int r, int s, int tok, const float * h
 }
 
 // The MTP passes' state in shared memory, re-read after every phase call (main_forward's ml_* pattern). Values held in
-// registers across the out-of-line phase calls were spilled, and the grid barrier's acquire poll invalidates L1 (CCTL.IVALL),
-// so each reload after a barrier went to L2 / DRAM on every block's path (Nsight Compute, 8-row code prompt:
+// registers across the out-of-line phase calls are spilled, and the grid barrier's acquire poll invalidates L1 (CCTL.IVALL),
+// so each reload after a barrier goes to L2 / DRAM on every block's path (8-row code prompt:
 // mtp_pass<1> after PH_MTP_FFN_DOWN li, the launch pointer, its sampling / penalty fields, the draft index: ~2.9 us per
 // draft step before the draft head streams; logits and the prefetch's warp index before that barrier ~0.6 us;
 // mtp_tail's draft loop i, ndraft, li, the ctl pointer: ~2.2 us per draft step before M0). Thread 0 writes, a later
@@ -6394,7 +6177,8 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
             // sampled drafts need the draft head's top logits (TOPK path); argmax drafts only the reduction
 #if MK_SPEC_LOG
             float2 * const tl = cB.dlog + k * (TOPK_MAX + 1);
-            lastb = lm_head<1, true, false, true>(R - 1, true, sm, s_tok, tl);
+            const float pres = __int_as_float(s_mtp[MS_PRES]), freq = __int_as_float(s_mtp[MS_FREQ]); // (the penalty as below)
+            lastb = lm_head<1, true, false, true>(R - 1, true, sm, s_tok, tl, pres != 0.f || freq != 0.f, pres, freq, k);
 #else
             float2 * const tl = cB.dq + k * TOPK_MAX;
             // presence / frequency penalty: draft k + 1 has the committed tokens and drafts 1..k in its context (the
@@ -6424,6 +6208,9 @@ __device__ __noinline__ void mtp_pass(int row0, int dtok, bool draft_row, int dr
                                                   reinterpret_cast<const float2 *>(sm + SM_CAND),
                                                   cB.dq + k * TOPK_MAX, (unsigned long long) c->mtp_P + 1 + k)
                                 : s_tok[0];
+#if MK_SPEC_LOG
+                dt = max(dt, 0); // (the logged list's best is -1 without a finite logit: token 0, as the argmax's)
+#endif
 #if MK_PROFILE
                 sub_stamp(2);
 #endif
@@ -6646,12 +6433,13 @@ __device__ __forceinline__ void write_h_rows_n(int T, int n) {
 }
 
 // a greedy row's token from its sampling candidate list (descending, insertion order among equals): the smallest id of
-// the leading equal values, as the argmax's "larger value, then smaller id"
+// the leading equal values, as the argmax's "larger value, then smaller id"; an unfilled list (no finite logit: ids -1,
+// lm_head sets err[0]) gives token 0, as the argmax does
 __device__ __forceinline__ int cand_argmax(const float2 * c) {
     const float v0 = c[0].x;
     int id = __float_as_int(c[0].y);
     for (int k = 1; k < TOPK_MAX && c[k].x == v0; k++) id = min(id, __float_as_int(c[k].y));
-    return id;
+    return max(id, 0);
 }
 
 // the batched passes' lm_head in LT-row passes over the head (each pass's last block leaves its rows in cB.cand: sampling,
@@ -6686,7 +6474,7 @@ __device__ __noinline__ void main_forward_b(const Launch & P, unsigned & epoch) 
             if constexpr (CK) attn_proj_ck<RT>(W);
             else
 #endif
-                attn_proj_wv<RT>(WV_LAYER_ARG(W, L), L / 4, 0, false);
+                attn_proj_wv<RT>(L, L / 4, 0, false);
             gsync(epoch, PH_ATTN_PROJ);
             int ab0 = 0; // lane i's items start on the block after lane i - 1's last one (att_rank)
             for (int i = 0; i < P.nl; i++) {
@@ -6720,7 +6508,7 @@ __device__ __noinline__ void main_forward_b(const Launch & P, unsigned & epoch) 
             if constexpr (CK) dn_proj_ck<RT>(W, dl, row_tab(P));
             else
 #endif
-                dn_proj_wv<RT, true>(WV_LAYER_ARG(W, L), dl, 0, 0, row_tab(P));
+                dn_proj_wv<RT, true>(L, dl, 0, 0, row_tab(P));
             gsync(epoch, PH_DN_PROJ);
             for (int it = blockIdx.x; it < P.nl * NVH; it += gridDim.x) {
                 const int i = it / NVH;
@@ -6922,7 +6710,7 @@ __device__ void bench_phase(int which, int layer, uint8_t * /*sm*/, unsigned & e
             else resid_any<T, 17>(W.fd, cB.qa, cB.x, true, W.attn_norm, sm);
         } else if (which == 2) {
             if (!W.attn) {
-                if (W.qkv.fm || W.gate.fm) dn_proj_wv<T>(WV_LAYER_ARG(W, L), 0, 0, 0);
+                if (W.qkv.fm || W.gate.fm) dn_proj_wv<T>(L, 0, 0, 0);
                 else dn_proj<T>(W, 0, 0, 0, sm);
             }
         }
@@ -7072,7 +6860,7 @@ __device__ __noinline__ void mtp_pass_b(const Launch & P, const MtpRows & mr, co
             // sampled drafts need the draft head's top logits (TOPK path); argmax drafts only the reduction
     #if MK_SPEC_LOG
             float2 * const tl = cB.dlog + k * (TOPK_MAX + 1);
-            const bool lastb = lm_head<1, true, false, true>(0, true, sm, s_tok, tl);
+            const bool lastb = lm_head<1, true, false, true>(0, true, sm, s_tok, tl, Q.pres != 0.f || Q.freq != 0.f, Q.pres, Q.freq, k);
     #else
             float2 * const tl = cB.dq + k * TOPK_MAX;
             // presence / frequency penalty: draft k + 1 has the committed tokens and drafts 1..k in its context
@@ -7088,10 +6876,13 @@ __device__ __noinline__ void mtp_pass_b(const Launch & P, const MtpRows & mr, co
                 cB.dlog[k * (TOPK_MAX + 1) + TOPK_MAX] = make_float2(mm[LM_LSE], mm[LM_BEST]);
     #endif
                 // (draft_sample reads lm_head's shared-memory copy of tl: the same values, without the L2 round trips)
-                const int dt = Q.spec_smp ? draft_sample_ol(Q.top_k, Q.temp, Q.top_p, Q.min_p, Q.seed,
-                                                            reinterpret_cast<const float2 *>(sm + SM_CAND),
-                                                            cB.dq + k * TOPK_MAX, (unsigned long long) c->mtp_P + 1 + k)
-                                          : s_tok[0];
+                int dt = Q.spec_smp ? draft_sample_ol(Q.top_k, Q.temp, Q.top_p, Q.min_p, Q.seed,
+                                                      reinterpret_cast<const float2 *>(sm + SM_CAND),
+                                                      cB.dq + k * TOPK_MAX, (unsigned long long) c->mtp_P + 1 + k)
+                                    : s_tok[0];
+    #if MK_SPEC_LOG
+                dt = max(dt, 0); // (as mtp_pass's)
+    #endif
                 c->tok[1 + k] = dt;
                 s_tok[1] = dt; // (for mtp_pf_embd)
                 // gate_chain 2 (policy chain=2) with sampled drafts: the chain runs over the drafted token's own probability
@@ -7332,7 +7123,7 @@ __global__ void __launch_bounds__(256) pk_glu(const float * __restrict__ g, cons
 #if MK_PF_INFCHK
             pf::chk_clamp(v, pf::CHK_IN_GLU);
 #endif
-            hv[e] = __float2half_rn(fminf(fmaxf(v, -65504.f), 65504.f));
+            hv[e] = __float2half_rn(fminf(fmaxf(v, -65504.f), 65504.f)); // (fmaxf drops a NaN: -65504; MK_PF_INFCHK counts it)
         }
         __half * og = o + 16 * (k >> 2) + 2 * (k & 3);
         *reinterpret_cast<__half2 *>(og) = __halves2half2(hv[0], hv[1]);
@@ -7405,10 +7196,9 @@ cudaError_t set_cView(const void * src, size_t count, size_t offset) { return cu
 #if MK_L2_TUNE
 cudaError_t set_cL2(const void * src, size_t count, size_t offset) { return cudaMemcpyToSymbol(::cL2, src, count, offset); }
 #endif
-// MK_FFNA (wv.cuh WvDeal): the wv phase tops' per-block dealing for nsm blocks with the old prologues' integer formulas,
-// then k_deal_check compares every entry with the device formulas (a difference: a message and cudaErrorInvalidValue)
+// wv.cuh's WvDeal table: the wv phase tops' per-block dealing for nsm blocks with the integer division formulas, then
+// k_deal_check compares every entry with the device's formulas (a difference: a message and cudaErrorInvalidValue)
 cudaError_t wv_deal_init(int nsm) {
-#if MK_FFNA & 9
     if (nsm < 1 || nsm > MK_MAX_GRID) return cudaErrorInvalidValue;
     WvDeal h[MK_MAX_GRID] = {};
     const unsigned nb = (unsigned) nsm, NJ = FF / 16, NTILE = D / 16, NTL = QKV / 16 + VD / 16, NQ = QKV / 16, NAB = AB_SPLIT * 2 * NVH,
@@ -7435,15 +7225,11 @@ cudaError_t wv_deal_init(int nsm) {
     if (e == cudaSuccess) e = cudaMemcpyFromSymbol(&bad, ::g_deal_bad, sizeof bad);
     if (e != cudaSuccess) return e;
     if (bad) {
-        fprintf(stderr, "[mk] MK_FFNA: %d of %d blocks' dealing table entries differ from the device formulas\n", bad, nsm);
+        fprintf(stderr, "[mk] wv dealing table: %d of %d blocks' entries differ from the device formulas\n", bad, nsm);
         return cudaErrorInvalidValue;
     }
-    fprintf(stderr, "[mk] MK_FFNA: wv phase-top dealing table, %d blocks (checked)\n", nsm);
+    if (mk_verbose()) fprintf(stderr, "[mk] wv phase-top dealing table, %d blocks (checked)\n", nsm);
     return cudaSuccess;
-#else
-    (void) nsm;
-    return cudaSuccess;
-#endif
 }
 cudaError_t set_cP(const void * src, size_t count, size_t offset) { return cudaMemcpyToSymbol(::cP, src, count, offset); }
 cudaError_t set_g_iq3s_grid(const void * src, size_t count, size_t offset) {
@@ -7521,28 +7307,17 @@ template void pk_embed<T_IQ2S>(int);
 template void pk_embed_img<T_IQ2S>(int);
 template void pk_embed<T_Q3K>(int);
 template void pk_embed_img<T_Q3K>(int);
-void pk_norm_quant(dim3 grid, const float * src, const float * w) { ::pk_norm_quant<<<grid, 256>>>(src, w); }
 void pk_norm_quant1(dim3 grid, const float * src, const float * w) { ::pk_norm_quant1<<<grid, 256>>>(src, w); }
-void pk_ab(const float * Wab, const int8_t * abq, const __half * abd, const float * fn, int T, cudaStream_t st) {
-    ::pk_ab<<<dim3((T + 63) / 64, AB_SPLITS), 256, 0, st>>>(Wab, abq, abd, fn, T);
-}
 void pk_ab2(const float * Wab, const int8_t * abq, const __half * abd, const float * fn, int T, cudaStream_t st) {
     const dim3 grid((T + 63) / 64, AB_SPLITS);
     if (abq) ::pk_ab2<true><<<grid, 128, 0, st>>>(Wab, abq, abd, fn, T);
     else ::pk_ab2<false><<<grid, 128, 0, st>>>(Wab, abq, abd, fn, T);
 }
-void pk_dn_prep(int T, int n0, int dl, const float * convw, const float * dt, const float * A) {
-    ::pk_dn_prep<<<T, 256>>>(T, n0, dl, convw, dt, A);
-}
 template <int NT> void pk_dn_prep_t(int T, int n0, int dl, const float * convw, const float * dt, const float * A) {
     ::pk_dn_prep_t<NT><<<(T + NT - 1) / NT, 256>>>(T, n0, dl, convw, dt, A);
 }
 template void pk_dn_prep_t<4>(int, int, int, const float *, const float *, const float *);
-template void pk_dn_prep_t<8>(int, int, int, const float *, const float *, const float *);
-void pk_conv_ring(int T, int n0, int dl, bool old) {
-    if (old) ::pk_conv_ring<false><<<std::min(T, CONV_RING), 256>>>(T, n0, dl); // MK_PFX bit 128
-    else ::pk_conv_ring<true><<<std::min(T, CONV_RING), 256>>>(T, n0, dl);
-}
+void pk_conv_ring(int T, int n0, int dl) { ::pk_conv_ring<<<std::min(T, CONV_RING), 256>>>(T, n0, dl); }
 void pk_ck_conv(int n0, int P, int dl, float * dst) { ::pk_ck_conv<<<CONV_RING, 256>>>(n0, P, dl, dst); }
 void pk_ck_hist(dim3 grid, int lo, int n0, int from_ring, float * dst) { ::pk_ck_hist<<<grid, 256>>>(lo, n0, from_ring, dst); }
 void pk_dn_scan(int T, int t0, const float * st_in, float * st_out) { ::pk_dn_scan<<<dim3(NVH, 2), 256>>>(T, t0, st_in, st_out); }
@@ -7579,80 +7354,53 @@ template void pk_mtp_in<true, T_Q3K>(dim3);
 void pk_argmax(dim3 grid, int t0) { ::pk_argmax<<<grid, 256>>>(t0); }
 void pk_glu(dim3 grid, const float * g, const float * u, __half * out, int ld) { ::pk_glu<<<grid, 256>>>(g, u, out, ld); }
 
-template <bool Q8> void pk_attn(int T, int n0, int slot) {
-    ::pk_attn<Q8><<<dim3((T + AT_Q - 1) / AT_Q, NKV), 192, AT_SMEM>>>(T, n0, slot);
+template <bool Q8> void pk_attn2(dim3 grid, int T, int n0, int slot, int nfull, int S, float * part, int r0) {
+    ::pk_attn2<Q8><<<grid, A2_NT, A2_SMEM>>>(T, n0, slot, nfull, S, part, r0);
 }
-template void pk_attn<false>(int, int, int);
-template void pk_attn<true>(int, int, int);
-template <bool Q8, bool PV16> void pk_attn2(dim3 grid, int T, int n0, int slot, int nfull, int S, float * part, int r0) {
-    ::pk_attn2<Q8, PV16><<<grid, A2_NT, A2_SMEM>>>(T, n0, slot, nfull, S, part, r0);
-}
-template void pk_attn2<false, false>(dim3, int, int, int, int, int, float *, int);
-template void pk_attn2<false, true>(dim3, int, int, int, int, int, float *, int);
-template void pk_attn2<true, false>(dim3, int, int, int, int, int, float *, int);
-template void pk_attn2<true, true>(dim3, int, int, int, int, int, float *, int);
+template void pk_attn2<false>(dim3, int, int, int, int, int, float *, int);
+template void pk_attn2<true>(dim3, int, int, int, int, int, float *, int);
 void pk_attn2_comb(dim3 grid, int T, int nfull, int S, const float * part) { ::pk_attn2_comb<<<grid, 256>>>(T, nfull, S, part); }
-// MK_PFX bit 64: pk_attn8, else pk_attn9 (the same outputs). VB = 8: pk_attn9's all-q8 form (pk_attn8 reads the slot's bits at run time).
-int pk_attn_old = 0;
-template <bool QROW, bool KLOW, bool EXA, int KB, int VB>
-void pk_attn8(dim3 grid, int T, int n0, int slot, int nfull, int S, float * part, int r0, int segt, int exh, float * part2,
+// pk_attn9's launcher (VB = 8: its all-q8 form)
+template <bool KLOW, bool EXA, int KB, int VB>
+void pk_attn9(dim3 grid, int T, int n0, int slot, int nfull, int S, float * part, int r0, int segt, int exh, float * part2,
               int exa) {
-    if (pk_attn_old) ::pk_attn8<QROW, KLOW, EXA, KB, (VB == 8 ? 0 : VB)><<<grid, A2_NT, A8_SMEM>>>(T, n0, slot, nfull, S, part, r0, segt, exh, part2, exa);
-    else ::pk_attn9<QROW, KLOW, EXA, KB, VB><<<grid, A2_NT, A8_SMEM>>>(T, n0, slot, nfull, S, part, r0, segt, exh, part2, exa);
+    ::pk_attn9<KLOW, EXA, KB, VB><<<grid, A2_NT, A8_SMEM>>>(T, n0, slot, nfull, S, part, r0, segt, exh, part2, exa);
 }
-template void pk_attn8<false, false>(dim3, int, int, int, int, int, float *, int, int, int, float *, int);
-template void pk_attn8<true, false>(dim3, int, int, int, int, int, float *, int, int, int, float *, int);
-template void pk_attn8<false, true>(dim3, int, int, int, int, int, float *, int, int, int, float *, int);
-template void pk_attn8<true, true>(dim3, int, int, int, int, int, float *, int, int, int, float *, int);
-template void pk_attn8<false, true, false, 6, 5>(dim3, int, int, int, int, int, float *, int, int, int, float *, int);
-template void pk_attn8<false, true, false, 5, 5>(dim3, int, int, int, int, int, float *, int, int, int, float *, int);
-template void pk_attn8<false, false, true>(dim3, int, int, int, int, int, float *, int, int, int, float *, int);
-template void pk_attn8<false, true, true>(dim3, int, int, int, int, int, float *, int, int, int, float *, int);
-template void pk_attn8<false, true, true, 6, 5>(dim3, int, int, int, int, int, float *, int, int, int, float *, int);
-template void pk_attn8<false, true, true, 5, 5>(dim3, int, int, int, int, int, float *, int, int, int, float *, int);
-template void pk_attn8<false, false, false, 0, 8>(dim3, int, int, int, int, int, float *, int, int, int, float *, int);
-template void pk_attn8<false, false, true, 0, 8>(dim3, int, int, int, int, int, float *, int, int, int, float *, int);
-void pk_attn8_combx(dim3 grid, int T, int n0, int nfull, int S, int segt, int exh, int r0, const float * part, const float * part2,
+template void pk_attn9<false>(dim3, int, int, int, int, int, float *, int, int, int, float *, int);
+template void pk_attn9<true>(dim3, int, int, int, int, int, float *, int, int, int, float *, int);
+template void pk_attn9<true, false, 6, 5>(dim3, int, int, int, int, int, float *, int, int, int, float *, int);
+template void pk_attn9<true, false, 5, 5>(dim3, int, int, int, int, int, float *, int, int, int, float *, int);
+template void pk_attn9<false, true>(dim3, int, int, int, int, int, float *, int, int, int, float *, int);
+template void pk_attn9<true, true>(dim3, int, int, int, int, int, float *, int, int, int, float *, int);
+template void pk_attn9<true, true, 6, 5>(dim3, int, int, int, int, int, float *, int, int, int, float *, int);
+template void pk_attn9<true, true, 5, 5>(dim3, int, int, int, int, int, float *, int, int, int, float *, int);
+template void pk_attn9<false, false, 0, 8>(dim3, int, int, int, int, int, float *, int, int, int, float *, int);
+template void pk_attn9<false, true, 0, 8>(dim3, int, int, int, int, int, float *, int, int, int, float *, int);
+void pk_attn9_combx(dim3 grid, int T, int n0, int nfull, int S, int segt, int exh, int r0, const float * part, const float * part2,
                     int exa) {
-    ::pk_attn8_combx<<<grid, 256>>>(T, n0, nfull, S, segt, exh, r0, part, part2, exa);
+    ::pk_attn9_combx<<<grid, 256>>>(T, n0, nfull, S, segt, exh, r0, part, part2, exa);
 }
 void pk_attn_attr() {
-    CK(cudaFuncSetAttribute(::pk_attn<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, AT_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, AT_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn2<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, A2_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn2<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, A2_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn2<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, A2_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn2<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, A2_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn8<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn8<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn8<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn8<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn8<false, true, false, 6, 5>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn8<false, true, false, 5, 5>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn9<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn9<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
+    CK(cudaFuncSetAttribute(::pk_attn2<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, A2_SMEM));
+    CK(cudaFuncSetAttribute(::pk_attn2<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, A2_SMEM));
+    CK(cudaFuncSetAttribute(::pk_attn9<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
+    CK(cudaFuncSetAttribute(::pk_attn9<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
+    CK(cudaFuncSetAttribute(::pk_attn9<true, false, 6, 5>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
+    CK(cudaFuncSetAttribute(::pk_attn9<true, false, 5, 5>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
+    CK(cudaFuncSetAttribute(::pk_attn9<false, false, 0, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
+}
+void pk_attn9_exa_attr() {
     CK(cudaFuncSetAttribute(::pk_attn9<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
     CK(cudaFuncSetAttribute(::pk_attn9<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn9<false, true, false, 6, 5>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn9<false, true, false, 5, 5>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn9<false, false, false, 0, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
-}
-void pk_attn8_exa_attr() {
-    CK(cudaFuncSetAttribute(::pk_attn8<false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn8<false, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn8<false, true, true, 6, 5>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn8<false, true, true, 5, 5>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn9<false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn9<false, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn9<false, true, true, 6, 5>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn9<false, true, true, 5, 5>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
-    CK(cudaFuncSetAttribute(::pk_attn9<false, false, true, 0, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
+    CK(cudaFuncSetAttribute(::pk_attn9<true, true, 6, 5>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
+    CK(cudaFuncSetAttribute(::pk_attn9<true, true, 5, 5>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
+    CK(cudaFuncSetAttribute(::pk_attn9<false, true, 0, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, A8_SMEM));
 }
 void pk_attn2_occupancy(int * nb) {
-    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(nb, ::pk_attn2<true, false>, A2_NT, A2_SMEM));
+    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(nb, ::pk_attn2<true>, A2_NT, A2_SMEM));
 }
-void pk_attn8_occupancy(int * nb) {
-    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(nb, ::pk_attn8<false, false>, A2_NT, A8_SMEM));
+void pk_attn9_occupancy(int * nb) {
+    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(nb, ::pk_attn9<false>, A2_NT, A8_SMEM));
 }
 
 template <int TYPE, bool GLU, int LAY> void pf_mmh_attr() {
