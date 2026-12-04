@@ -102,6 +102,32 @@ extern char ** environ; // (state files: the MK_* settings in the key)
 #ifndef MK_L2_TUNE
 #define MK_L2_TUNE 0
 #endif
+// Wave 6 (exact, measured as one build against 1ecb507; -D...=0 gives back 1ecb507's code for each). Defined here, before any use:
+// MK_FORMAL_SYNC is tested in qwen38_mk.cu ahead of its local #ifndef, so a flag-less build needs these to be set first.
+#ifndef MK_Q32N
+#define MK_Q32N 1 // resid K2 combine: a batch's q32_store chains interleaved
+#endif
+#ifndef MK_FORMAL_SYNC
+#define MK_FORMAL_SYNC 1 // correct6's PTX-model fences / __syncwarp (lm_head ticket, softmax, resid last arrival)
+#endif
+#ifndef MK_FFNA
+#define MK_FFNA 7 // wv phase-top dealing table, ssq loads first, meta-first fill (bit 8, the proj wrappers' dealing: off)
+#endif
+#ifndef MK_WVREMAT
+#define MK_WVREMAT 1 // dn_proj_wv / attn_proj_wv rebuild their loop state after each tile call (needs MK_FFNA's table)
+#endif
+#ifndef MK_W48Z
+#define MK_W48Z 1 // attn_core_w48m: dead acc[2] tile re-zeroed, next k-step's Q loads first
+#endif
+#ifndef MK_K6X
+#define MK_K6X 1 // preset D T8: K6 expansion on the P V warps
+#endif
+#ifndef MK_LMH8
+#define MK_LMH8 1 // lm_head<8>: pen drafts staged in shared memory, loaded per row pair
+#endif
+#ifndef MK_SILUPAD
+#define MK_SILUPAD 1 // ffn_gu_wv at T < 8: padding columns feed silu 1 (fast division path), results unchanged
+#endif
 // Not compile-time switches (the served behaviour is built in): a -D for one of these names stops the build.
 #if defined(MK_WV)
 #error "MK_WV is built in (its served value): drop -DMK_WV"
@@ -198,6 +224,10 @@ constexpr int MAXT = 8;
 #endif
 constexpr int MAXD = MK_MAXD; // the most tokens of one decode verify pass
 static_assert(MAXD == MAXT || MAXD == 2 * MAXT, "MK_MAXD: 8 or 16 (the deep pass: two 8-row attention calls)");
+// per-block scratch of the AI+ decode path and MACaQ (Bufs::xrot), in halves: MAXD rows of FF, but never less than the AI+ int8
+// layout (ait_wv.cuh: AIT_SA_BASE + 3 AIT_SA_SLOT = 308032 bytes; at MAXD = 8, MAXD FF halves are 278528 bytes and the scale
+// slots lay over the next block's scratch)
+constexpr size_t XROT_HALVES = (size_t) MAXD * 17408 > (size_t) 154016 ? (size_t) MAXD * 17408 : (size_t) 154016;
 // batched launches (parallel slots) wider than a solo pass: RMAX rows over the lanes, the wv phases in K sub-chunk fills
 // (wv.cuh "batched passes wider than MAXT rows"); the row buffers hold RMAX rows
 #ifndef MK_PAR_RMAX
@@ -364,6 +394,9 @@ struct Mat {
     const __half * d; // per-row block scales for repacked Q6_K / Q8_0
     int type, K, N, rb, nd;
     int fm; // 1: stored in the wv layout (wv.cuh; main-pass matrices of the wv types), read by the wv phases and mmh<.., 1>
+    // MACaQ: the input channels' pre-scale p (x' = B (x p), B a 64-point block Hadamard), kept in d (an IQ4_XS matrix has no
+    // per-row scale stream; a field of its own would not fit the 64 KB of constant data); nullptr: none
+    __host__ __device__ const float * ps() const { return type == T_IQ4X && fm ? reinterpret_cast<const float *>(d) : nullptr; }
 };
 
 struct LayerW {

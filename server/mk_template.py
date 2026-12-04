@@ -4,14 +4,27 @@ import json
 import re
 
 import jinja2
+import jinja2.ext
+import jinja2.nodes
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from mk_errors import BadRequest
 from mk_log import log
 
 
+class GenerationExtension(jinja2.ext.Extension):
+    """{% generation %} .. {% endgeneration %} (transformers' assistant-mask marker): the body renders as it is"""
+    tags = {"generation"}
+
+    def parse(self, parser):
+        lineno = next(parser.stream).lineno
+        body = parser.parse_statements(["name:endgeneration"], drop_needle=True)
+        return jinja2.nodes.Scope(body, lineno=lineno) if hasattr(jinja2.nodes, "Scope") else body
+
+
 def make_template(src):
-    env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
+    env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
+                                        extensions=["jinja2.ext.loopcontrols", GenerationExtension])
 
     def raise_exception(msg):
         raise jinja2.exceptions.TemplateError(msg)

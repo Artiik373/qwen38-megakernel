@@ -243,7 +243,7 @@ __device__ __forceinline__ void ait_acc_q(const AitMat m, int tile, int sb0, int
 static_assert(AIT_XLD == FF, "AIT_XLD is the widest K (ffn_down input)");
 
 __device__ __forceinline__ bool ait_type(int t) { return t == T_AIT3 || t == T_AIT4 || t == T_AIT5U; }
-__device__ __forceinline__ const __half * ait_xr() { return cB.xrot + (size_t) blockIdx.x * ((size_t) MAXD * AIT_XLD); }
+__device__ __forceinline__ const __half * ait_xr() { return cB.xrot + (size_t) blockIdx.x * XROT_HALVES; }
 
 // The int8 decode path (llamAmpere style): B = the rotated activations times the matrix's column scale, quantised to int8 per
 // (token, 256-K block); A = the trellis levels as int8 (aq_dec_*, ait_dec.cuh); mma.m16n8k32.s8. Up to 3 matrices that read the
@@ -260,6 +260,7 @@ struct AitHdr {
     int pad[7];
 };
 constexpr int AIT_XQ_SLOT = 98304, AIT_SA_SLOT = 4352, AIT_XQ_BASE = 64, AIT_SA_BASE = 64 + 3 * 98304;
+static_assert((size_t) (AIT_SA_BASE + 3 * AIT_SA_SLOT) <= XROT_HALVES * 2, "the AI+ layout must fit the block's xrot scratch");
 __device__ __forceinline__ void ait_add(AitSet & s, const Mat & m) {
     if (!ait_type(m.type) || s.n >= 3) return;
     s.d[s.n++] = m.type == T_AIT5U ? nullptr : m.d;
@@ -272,7 +273,7 @@ __device__ __forceinline__ const float * ait_sa(const AitHdr * h, int slot) { re
 
 // units [u0, u0 + US) (32 elements each; US a multiple of 8) of T rows of q -> rotated, scaled, int8 in the block's scratch
 __device__ __noinline__ void ait_rot_fill(const QBuf & q, int T, int u0, int US, const AitSet ts) {
-    int8_t * const base = reinterpret_cast<int8_t *>(cB.xrot + (size_t) blockIdx.x * ((size_t) MAXD * AIT_XLD));
+    int8_t * const base = reinterpret_cast<int8_t *>(cB.xrot + (size_t) blockIdx.x * XROT_HALVES);
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int nb = US >> 3;
     if (threadIdx.x == 0) {

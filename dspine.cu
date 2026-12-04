@@ -206,6 +206,7 @@ int MKEngine::Impl::dsp_draft(int nd) {
     else if (hw.embd_t == T_Q8_0) mkl::pk_embed<T_Q8_0>(M);
     else if (hw.embd_t == T_IQ4X) mkl::pk_embed<T_IQ4X>(M);
     else if (hw.embd_t == T_IQ2S) mkl::pk_embed<T_IQ2S>(M);
+    else if (hw.embd_t == T_Q3K) mkl::pk_embed<T_Q3K>(M);
     else mkl::pk_embed<T_Q4K>(M);
     CK(cudaMemcpyAsync(s.x, hp.x, (size_t) M * D * sizeof(float), cudaMemcpyDeviceToDevice, 0));
     for (int l = 0; l < dsp::NLY; l++) {

@@ -378,7 +378,7 @@ static int run(int argc, char ** argv) {
             fclose(f);
             fprintf(stderr, "%zu images from %s\n", kimg.size(), kld_images.c_str());
         }
-        MKEngine eng(model, std::max(ctx, (int) longest + 64), 0, "", kv_mode);
+        MKEngine eng(model, std::max(ctx, (int) longest + 64), 0, "", kv_mode, mtp);
         for (const std::string & sp : specs) {
             if (!kld_specs.empty()) {
                 eng.set_kv_emu(sp);
@@ -516,6 +516,12 @@ static int run(int argc, char ** argv) {
             const int n_dec = (int) out.size() - 1;
             const long cyc = eng.stats.cycles - s0.cycles, dr = eng.stats.drafted - s0.drafted, ac = eng.stats.accepted - s0.accepted;
             fprintf(stderr, "\n[mk] prompt %d tok in %.3f s (%.1f tok/s)\n", (int) in.size(), pf, in.size() / pf);
+            if (getenv("MK_DBG_H")) { // debug: the final hidden state of the last position
+                const std::vector<float> hh = eng.last_hidden();
+                double ss = 0;
+                for (float v : hh) ss += (double) v * v;
+                fprintf(stderr, "[dbg] last hidden: rms %.5f  %.4f %.4f %.4f %.4f %.4f\n", sqrt(ss / hh.size()), hh[0], hh[1], hh[2], hh[3], hh[4]);
+            }
             fprintf(stderr, "[mk] decode %d tok in %.3f s = %.2f tok/s | cycles %ld, accepted %ld/%ld drafts (%.1f%%), %.2f tok/cycle\n",
                     n_dec, dc, n_dec / dc, cyc, ac, dr, dr ? 100.0 * ac / dr : 0.0, cyc ? (double) n_dec / cyc : 0.0);
             return std::make_pair(out, eog);
